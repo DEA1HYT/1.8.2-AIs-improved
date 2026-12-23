@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -179,6 +179,7 @@
     <ClInclude Include="Four_E_Zero_H\Public\Events.h" />
     <ClInclude Include="Four_E_Zero_H\Public\Finders.h" />
     <ClInclude Include="Four_E_Zero_H\Public\GUI.h" />
+    <ClInclude Include="Four_E_Zero_H\Public\Admin.h" />
     <ClInclude Include="Four_E_Zero_H\Public\hde64.hpp" />
     <ClInclude Include="Four_E_Zero_H\Public\Hooking.hpp" />
     <ClInclude Include="Four_E_Zero_H\Public\LateGame.h" />
@@ -237,6 +238,7 @@
     <ClCompile Include="Four_E_Zero_H\Private\Events.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\Finders.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\GUI.cpp" />
+    <ClCompile Include="Four_E_Zero_H\Private\Admin.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\hde64.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\Hooking.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\BotAI.cpp" />

@@ -469,6 +469,22 @@ bool UFortLootPackage::SpawnLootHook(ABuildingContainer* Container)
         free(LootDrop);
     }
 
+    // Ammo boxes can occasionally contain the Zapotron's otherwise rare ammo.
+    static auto AmmoCrateClass = FindObject<UClass>(L"/Game/Building/ActorBlueprints/Containers/Tiered_Short_Ammo_3_Parent.Tiered_Short_Ammo_3_Parent_C");
+    if (AmmoCrateClass && Container->IsA(AmmoCrateClass) && (rand() % 100) < 25)
+    {
+        static auto EnergyCells = FindObject<UFortItemDefinition>(L"AthenaAmmoDataEnergyCell");
+        if (EnergyCells)
+        {
+            auto EnergyCellEntry = AFortInventory::MakeItemEntry(EnergyCells, 6, 0);
+            if (EnergyCellEntry)
+            {
+                AFortInventory::SpawnPickup(Container, *EnergyCellEntry);
+                free(EnergyCellEntry);
+            }
+        }
+    }
+
     Container->bAlreadySearched = true;
     Container->OnRep_bAlreadySearched();
     Container->SearchBounceData.SearchAnimationCount++;

@@ -6,6 +6,7 @@
 #include "../Public/FortPlayerPawnAthena.h"
 #include "../Public/FortWeapon.h"
 #include <ShlObj.h>
+#include <unordered_set>
 
 uint32_t OnItemInstanceAddedVft;
 
@@ -631,8 +632,45 @@ void SpawnPickup_(UObject* Object, FFrame& Stack, AFortPickupAthena** Ret)
     Stack.StepCompiledIn(&Direction);
     Stack.IncrementCode();
 
-    *Ret = AFortInventory::SpawnPickup(Position, ItemDefinition, NumberToSpawn, ItemDefinition->IsA<UFortWeaponItemDefinition>() ? AFortInventory::GetStats((UFortWeaponItemDefinition*)ItemDefinition)->ClipSize : 0,
+    const int LoadedAmmo = ItemDefinition && ItemDefinition->IsA<UFortWeaponItemDefinition>()
+        ? AFortInventory::GetStats((UFortWeaponItemDefinition*)ItemDefinition)->ClipSize : 0;
+
+    *Ret = AFortInventory::SpawnPickup(Position, ItemDefinition, NumberToSpawn, LoadedAmmo,
                                        EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+
+    // SpawnPickup is called by the supply-drop actor for its contents. Roll only
+    // once per actor so a drop containing multiple normal items still has a 5% chance.
+    static std::unordered_set<UObject*> ProcessedSupplyDrops;
+    if (!Object || !ProcessedSupplyDrops.insert(Object).second)
+        return;
+
+    if ((rand() % 100) >= 5)
+        return;
+
+    static auto Zapotron = FindObject<UFortItemDefinition>(L"WID_Sniper_AMR_Athena_SR_Ore_T03");
+    static auto EnergyCells = FindObject<UFortItemDefinition>(L"AthenaAmmoDataEnergyCell");
+
+    if (!Zapotron || !EnergyCells)
+    {
+        static bool bLoggedMissingZapotronAssets = false;
+        if (!bLoggedMissingZapotronAssets)
+        {
+            printf("[SUPPLY DROP] Zapotron bonus disabled: missing Zapotron (%s) or Energy Cell (%s) item definition.\n",
+                Zapotron ? "found" : "missing", EnergyCells ? "found" : "missing");
+            bLoggedMissingZapotronAssets = true;
+        }
+        return;
+    }
+
+    const int ZapotronClip = Zapotron->IsA<UFortWeaponItemDefinition>()
+        ? AFortInventory::GetStats((UFortWeaponItemDefinition*)Zapotron)->ClipSize : 0;
+
+    AFortInventory::SpawnPickup(Position, Zapotron, 1, ZapotronClip,
+        EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+    AFortInventory::SpawnPickup(Position + FVector(35.f, 0.f, 0.f), EnergyCells, 18, 0,
+        EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+
+    printf("[SUPPLY DROP] Rare Zapotron drop spawned with 18 Energy Cells.\n");
 }
 
 void RemoveInventoryStateValue()

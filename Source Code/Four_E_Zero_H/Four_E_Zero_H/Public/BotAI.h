@@ -102,6 +102,8 @@ namespace BotAI
 
     void GameThreadTick();
 
+    std::string DisplayName(AFortPlayerStateAthena* PlayerState);
+
     void RenameUnnamedBots();
 
     void DressUndressedBots();

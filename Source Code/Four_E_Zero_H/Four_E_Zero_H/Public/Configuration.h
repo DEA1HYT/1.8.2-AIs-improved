@@ -5,6 +5,10 @@ struct FConfiguration
     static inline auto Playlist = L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo";
     static inline auto MaxTickRate = 30;
 
+    // 1 = Solo, 2 = Duo, 4 = Squad
+    static inline auto TeamSize = 1;
+    static inline auto bBotsFillMyTeam = true;
+
     static inline auto bDisableStorm = false;
 
     static inline auto bUseMapStormTimes = true;
@@ -87,6 +91,9 @@ struct FConfiguration
 
     static inline auto BotShotAggroTicks = 180;
 
+    // Share of on-target bot rounds that actually hit a real player (100 = old behaviour)
+    static inline auto BotAccuracyPercent = 90;
+
     static inline auto BotAimErrorDegrees = 3.2f;
 
     static inline auto BotAimErrorPitchScale = 0.5f;
@@ -148,7 +155,7 @@ struct FConfiguration
     static inline auto MaxNPCs = 40;
 
     static inline auto bNPCLog = true;
-    static inline constexpr auto bGUI = false;
+    static inline constexpr auto bGUI = true;
     static inline constexpr auto bCustomCrashReporter = true;
     static inline constexpr auto bUseStdoutLog = false;
     static inline constexpr auto WebhookURL = "";

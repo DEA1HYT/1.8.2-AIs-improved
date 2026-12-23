@@ -150,6 +150,7 @@ namespace BotAI
     static std::string GiveBotSpareRounds(AFortInventory* Inventory, const UFortItemDefinition* Gun);
 
     static std::set<void*> LoadoutGiven;
+    // Bots never receive a spawn kit. They must earn equipment from chests and floor loot.
     static constexpr bool kBotsSpawnWithGuns = false;
 
     static std::map<void*, const UFortItemDefinition*> BotWeapons;
@@ -2860,66 +2861,7 @@ namespace BotAI
             if (PC->HasbHasInitializedWorldInventory())
                 PC->bHasInitializedWorldInventory = true;
 
-
-
-            const bool bLootpoolKit = kBotsSpawnWithGuns && PC->WorldInventory && GiveBotLootpoolKit(PC, PlayerState) > 0;
-
-            static const wchar_t* KitPaths[] = {
-                L"/Game/Athena/Items/Weapons/WID_Assault_AutoHigh_Athena_SR_Ore_T03.WID_Assault_AutoHigh_Athena_SR_Ore_T03",
-                L"/Game/Athena/Items/Weapons/WID_Shotgun_Standard_Athena_C_Ore_T03.WID_Shotgun_Standard_Athena_C_Ore_T03",
-                L"/Game/Athena/Items/Weapons/WID_Sniper_BoltAction_Scope_Athena_SR_Ore_T03.WID_Sniper_BoltAction_Scope_Athena_SR_Ore_T03",
-                L"/Game/Athena/Items/Consumables/PurpleStuff/Athena_PurpleStuff.Athena_PurpleStuff",
-                L"/Game/Athena/Items/Consumables/PurpleStuff/Athena_PurpleStuff.Athena_PurpleStuff",
-                L"/Game/Athena/Items/Consumables/Grenade/Athena_Grenade.Athena_Grenade",
-            };
-            static const wchar_t* KitShort[] = {
-                L"WID_Assault_AutoHigh_Athena_SR_Ore_T03",
-                L"WID_Shotgun_Standard_Athena_C_Ore_T03",
-                L"WID_Sniper_BoltAction_Scope_Athena_SR_Ore_T03",
-                L"Athena_PurpleStuff",
-                L"Athena_PurpleStuff",
-                L"Athena_Grenade",
-            };
-            if (kBotsSpawnWithGuns && PC->WorldInventory && !bLootpoolKit)
-            {
-                for (int ki = 0; ki < 6; ki++)
-                {
-                    auto Def = FindObject<UFortItemDefinition>(KitPaths[ki]);
-                    if (!Def)
-                        Def = FindObject<UFortItemDefinition>(KitShort[ki]);
-                    if (!Def)
-                    {
-                        std::wstring wn(KitShort[ki]);
-                        std::string nn(wn.begin(), wn.end());
-                        Def = TUObjectArray::FindObject<UFortItemDefinition>(nn.c_str());
-                    }
-                    if (!Def)
-                    {
-                        std::wstring wn(KitShort[ki]);
-                        std::string nn(wn.begin(), wn.end());
-                        std::string dn = nn + "." + nn;
-                        Def = TUObjectArray::FindObject<UFortItemDefinition>(dn.c_str());
-                    }
-                    if (Def)
-                    {
-                        int clip = 1;
-                        if (auto W = Def->Cast<UFortWeaponItemDefinition>())
-                        {
-                            if (auto Stats = AFortInventory::GetStats(W))
-                                if (Stats->ClipSize > 0)
-                                    clip = Stats->ClipSize;
-                            PC->WorldInventory->GiveItem(Def, 1, clip);
-
-                            GiveBotSpareRounds(PC->WorldInventory, Def);
-                        }
-                        else
-                            PC->WorldInventory->GiveItem(Def, 1);
-                    }
-                }
-
-                NoteFixedBotKit(PlayerState, "the loot tables gave no gun");
-            }
-
+            // No spawn kit: bots acquire gear through TickBotLooting after landing.
             {
                 GameState->PlayersLeft++;
                 GameState->OnRep_PlayersLeft();
@@ -7614,6 +7556,8 @@ namespace BotAI
 
     void GiveBotLoadouts()
     {
+        // Intentionally do not grant bots weapons, consumables, ammunition or materials.
+        // TickBotLooting() handles chest and floor-loot acquisition after they land.
         auto World = UWorld::GetWorld();
         if (!World || !World->GameState)
             return;
@@ -7622,125 +7566,13 @@ namespace BotAI
         if (!GameState->HasPlayerArray())
             return;
 
-        static const wchar_t* FixedWeapons[] = {
-            L"WID_Assault_AutoHigh_Athena_SR_Ore_T03",
-            L"WID_Shotgun_Standard_Athena_C_Ore_T03",
-            L"WID_Sniper_BoltAction_Scope_Athena_SR_Ore_T03",
-        };
-        static const wchar_t* FixedConsumables[] = {
-            L"Athena_PurpleStuff",
-            L"Athena_PurpleStuff",
-            L"Athena_Grenade",
-        };
-
         for (int i = 0; i < GameState->PlayerArray.Num(); i++)
         {
             auto PS = (AFortPlayerStateAthena*)GameState->PlayerArray[i];
             if (!PS || !PS->HasbIsABot() || !PS->bIsABot || NPCs::IsNPC(PS))
                 continue;
 
-            auto OwnerActor = PS->Owner;
-            if (!OwnerActor)
-                continue;
-
-            if (LoadoutGiven.find((void*)PS) != LoadoutGiven.end())
-                continue;
-            if (!kBotsSpawnWithGuns)
-            {
-                LoadoutGiven.insert((void*)PS);
-                continue;
-            }
-
-            auto Controller = OwnerActor->Cast<AFortPlayerControllerAthena>();
-            if (!Controller || !Controller->Pawn)
-                continue;
-
-            auto Pawn = (AFortPlayerPawnAthena*)Controller->Pawn;
-            if (!Pawn)
-                continue;
-
-            if (Pawn->HasbIsSkydiving() && Pawn->bIsSkydiving)
-                continue;
-
-            if (Controller->WorldInventory && GiveBotLootpoolKit(Controller, PS) > 0)
-            {
-                BotInventories[(void*)PS] = Controller->WorldInventory;
-                LoadoutGiven.insert((void*)PS);
-                continue;
-            }
-
-            auto Inv = EnsureBotInventory(OwnerActor);
-            if (Inv)
-                BotInventories[(void*)PS] = Inv;
-
-            bool gaveAny = false;
-            FGuid primaryGuid{};
-
-            for (auto WName : FixedWeapons)
-            {
-                auto WeaponDef = FindItemDefByName(WName);
-                if (!WeaponDef)
-                {
-                    std::wstring wn(WName);
-                    std::string nn(wn.begin(), wn.end());
-                    static int miss = 0;
-                    if (miss++ < 8)
-                        LogLine("[LOADOUT] Missing weapon '%s' on this build.", nn.c_str());
-                    continue;
-                }
-
-                int ClipSize = 30;
-                if (auto RangedDef = WeaponDef->Cast<UFortWeaponItemDefinition>())
-                {
-                    if (auto Stats = AFortInventory::GetStats(RangedDef))
-                        if (Stats->ClipSize > 0)
-                            ClipSize = Stats->ClipSize;
-                }
-
-                if (Inv)
-                {
-                    auto Item = Inv->GiveItem(WeaponDef, 1, ClipSize);
-                    if (Item && Item->HasItemEntry() && FFortItemEntry::HasItemGuid())
-                    {
-                        if (!gaveAny)
-                            primaryGuid = Item->ItemEntry.ItemGuid;
-                        gaveAny = true;
-                    }
-
-                    GiveBotSpareRounds(Inv, WeaponDef);
-                }
-
-                if (!gaveAny || primaryGuid.A == 0)
-                {
-                    auto Equipped = Pawn->EquipWeaponDefinition(WeaponDef, primaryGuid);
-                    (void)Equipped;
-                }
-            }
-
-            if (auto FirstDef = FindItemDefByName(FixedWeapons[0]))
-            {
-                Pawn->EquipWeaponDefinition(FirstDef, primaryGuid);
-                BotWeaponClipSize[(void*)PS] = 30;
-            }
-
-            for (auto CName : FixedConsumables)
-            {
-                auto ConsDef = FindItemDefByName(CName);
-                if (!ConsDef)
-                {
-                    std::wstring wn(CName);
-                    std::string nn(wn.begin(), wn.end());
-                    static int missc = 0;
-                    if (missc++ < 6)
-                        LogLine("[LOADOUT] Missing consumable '%s' on this build.", nn.c_str());
-                    continue;
-                }
-                if (Inv)
-                    Inv->GiveItem(ConsDef, 1, 0);
-            }
-
             LoadoutGiven.insert((void*)PS);
-            NoteFixedBotKit(PS, Controller->WorldInventory ? "the loot tables gave no gun" : "it has no inventory of its own");
         }
     }
 

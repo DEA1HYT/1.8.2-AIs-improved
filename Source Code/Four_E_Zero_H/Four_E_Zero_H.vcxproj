@@ -239,7 +239,6 @@
     <ClCompile Include="Four_E_Zero_H\Private\GUI.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\hde64.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\Hooking.cpp" />
-    <ClCompile Include="Four_E_Zero_H\Private\LateGame.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\BotAI.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\NPCs.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\PlaceDump.cpp" />

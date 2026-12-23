@@ -31,7 +31,7 @@ struct FConfiguration
 
     static inline auto BotZoneEntryFraction = 0.5f;
 
-    static inline auto bRecordPlaceDump = true;
+    static inline auto bRecordPlaceDump = false;
 
     static inline auto PlaceDumpHotkey = 0x73;
 
@@ -43,7 +43,7 @@ struct FConfiguration
 
     static inline auto PlaceDumpMinSpacing = 120.f;
 
-    static inline auto bRecordBots = true;
+    static inline auto bRecordBots = false;
 
     static inline auto PlaceDumpBotIntervalSeconds = 1.0f;
 
@@ -134,15 +134,15 @@ struct FConfiguration
     static inline auto bAutoRestart = false;
 
     static inline auto bKeepInventory = false;
-    static inline auto AutoFillTargetPlayerCount = 100;
+    static inline auto AutoFillTargetPlayerCount = 50;
 
     static inline auto HotDropPoi = "";
 
     static inline auto HotDropBots = 0;
 
     static inline auto HotDropRadius = 9000.f;
-    static inline auto AutoFillBatchSize = 5;
-    static inline auto AutoFillIntervalSeconds = 2;
+    static inline auto AutoFillBatchSize = 2;
+    static inline auto AutoFillIntervalSeconds = 1;
     static inline auto Port = 7777;
     static inline auto bEnableIris = true;
 

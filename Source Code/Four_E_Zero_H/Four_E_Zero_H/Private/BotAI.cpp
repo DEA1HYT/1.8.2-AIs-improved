@@ -67,7 +67,17 @@ static bool LogTagAllowed(const char* Fmt)
 static void WriteLogText(const char* Text)
 {
     fprintf(stdout, "%s\n", Text);
-    fflush(stdout);
+
+    // Flushing to disk on every line stalls the game thread, so flush every 2 seconds at most.
+    static ULONGLONG LastFlush = 0;
+    const ULONGLONG NowMs = GetTickCount64();
+    const bool bFlush = NowMs - LastFlush >= 2000;
+
+    if (bFlush)
+    {
+        LastFlush = NowMs;
+        fflush(stdout);
+    }
 
     // "w" wipes the old file once, the first time a line is written this run
     static FILE* File = nullptr;
@@ -82,7 +92,9 @@ static void WriteLogText(const char* Text)
     if (File)
     {
         fprintf(File, "%s\n", Text);
-        fflush(File);
+
+        if (bFlush)
+            fflush(File);
     }
 }
 
@@ -3085,7 +3097,7 @@ namespace BotAI
     {
         const float Now = World ? (float)UGameplayStatics::GetTimeSeconds(World) : 0.f;
 
-        if (World && (Now - GChestCacheAt) > 20.f)
+        if (World && (Now - GChestCacheAt) > 45.f)
         {
             GChestCacheAt = Now;
             GChestCache.clear();
@@ -14014,7 +14026,7 @@ namespace BotAI
     {
         const float Now = World ? (float)UGameplayStatics::GetTimeSeconds(World) : 0.f;
 
-        if (World && (Now - GDoorCacheAt) > 15.f)
+        if (World && (Now - GDoorCacheAt) > 60.f)
         {
             GDoorCacheAt = Now;
             GDoorCache.clear();
@@ -16200,7 +16212,7 @@ namespace BotAI
     {
         const float Now = World ? (float)UGameplayStatics::GetTimeSeconds(World) : 0.f;
 
-        if (World && (Now - GFloorGunCacheAt) > 10.f)
+        if (World && (Now - GFloorGunCacheAt) > 20.f)
         {
             GFloorGunCacheAt = Now;
             GFloorGunCache.clear();

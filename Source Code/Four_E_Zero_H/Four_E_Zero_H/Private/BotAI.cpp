@@ -20038,3 +20038,11 @@ namespace BotAI
         TickLandings(World);
     }
 }
+
+namespace BotAI
+{
+    std::string DisplayName(AFortPlayerStateAthena* PlayerState)
+    {
+        return SafeNameOf(PlayerState);
+    }
+}

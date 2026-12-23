@@ -1,0 +1,52 @@
+name: Build Fortnite 1.8.2 AIs
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Release x64 DLLs
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build solution
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "${{ github.workspace }}\artifacts" | Out-Null
+          msbuild "Source Code\1.8.2 AIs.sln" `
+            /m `
+            /t:Build `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:OutDir="${{ github.workspace }}\artifacts\" `
+            /p:WindowsTargetPlatformVersion=10.0 `
+            /verbosity:minimal
+
+      - name: Verify DLL outputs
+        shell: pwsh
+        run: |
+          $dlls = Get-ChildItem "${{ github.workspace }}\artifacts" -Filter *.dll -File
+          if ($dlls.Count -lt 2) {
+            Write-Error "Expected both server and client DLLs, but found $($dlls.Count)."
+            exit 1
+          }
+          $dlls | ForEach-Object { Write-Host $_.FullName }
+
+      - name: Upload compiled DLLs
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fortnite-1.8.2-AIs-Release-x64
+          path: artifacts/*.dll
+          if-no-files-found: error
+          retention-days: 14

@@ -24,6 +24,7 @@
 #include "../Public/FortSafeZoneIndicator.h"
 #include "../Public/LevelStreamingDynamic.h"
 #include "../Public/FortAthenaSpawningPolicyManager.h"
+#include <map>
 #include <random>
 #include <vector>
 
@@ -1719,11 +1720,25 @@ uint8_t AFortGameMode::PickTeam(AFortGameMode* GameMode, uint8_t PreferredTeam, 
     }
     else
     {
-        if (++PlayersOnCurTeam >= (Playlist ? Playlist->MaxSquadSize : 1))
+        // 1.8.2 has no playlist to read a squad size from, so use the server window's choice.
+        // Real players are tracked separately because bot team allocation also moves CurrentTeam.
+        static uint8_t HumanTeam = 0;
+        static int HumansOnTeam = 0;
+
+        static std::map<void*, uint8_t> Picked;
+
+        auto Existing = Picked.find((void*)Controller);
+        if (Existing != Picked.end())
+            return Existing->second;
+
+        if (HumanTeam == 0 || HumansOnTeam >= FConfiguration::TeamSize)
         {
-            CurrentTeam++;
-            PlayersOnCurTeam = 0;
+            HumanTeam = CurrentTeam++;
+            HumansOnTeam = 0;
         }
+
+        HumansOnTeam++;
+        ret = Picked[(void*)Controller] = HumanTeam;
     }
 
     return ret;

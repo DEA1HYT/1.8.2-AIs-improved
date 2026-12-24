@@ -21050,6 +21050,25 @@ namespace BotAI
             }
         }
 
+        // The lobby target is the host's bot count plus the real players.
+        {
+            auto FillWorld = UWorld::GetWorld();
+            auto FillState = FillWorld ? (AFortGameStateAthena*)FillWorld->GameState : nullptr;
+
+            if (FillState && FillState->HasPlayerArray())
+            {
+                int Humans = 0;
+                for (int i = 0; i < FillState->PlayerArray.Num(); i++)
+                {
+                    auto PS = (AFortPlayerStateAthena*)FillState->PlayerArray[i];
+                    if (PS && !(PS->HasbIsABot() && PS->bIsABot))
+                        Humans++;
+                }
+
+                FConfiguration::AutoFillTargetPlayerCount = FConfiguration::BotCount + Humans;
+            }
+        }
+
         if (FConfiguration::AutoFillTargetPlayerCount <= 0)
             return;
 
@@ -21288,7 +21307,21 @@ namespace BotAI
                 LastFillTime = Now;
                 int remaining = FConfiguration::AutoFillTargetPlayerCount - currentCount;
                 int batch = remaining < FConfiguration::AutoFillBatchSize ? remaining : FConfiguration::AutoFillBatchSize;
-                SpawnBots(FVector(0, 0, 0), batch);
+
+                int BotsNow = 0;
+                for (int i = 0; i < GameState->PlayerArray.Num(); i++)
+                {
+                    auto PS = (AFortPlayerStateAthena*)GameState->PlayerArray[i];
+                    if (PS && PS->HasbIsABot() && PS->bIsABot && !NPCs::IsNPC(PS))
+                        BotsNow++;
+                }
+
+                // Never go past the chosen number while a joining player is still loading in.
+                if (batch > FConfiguration::BotCount - BotsNow)
+                    batch = FConfiguration::BotCount - BotsNow;
+
+                if (batch > 0)
+                    SpawnBots(FVector(0, 0, 0), batch);
                 LogLine("[BotAI] AutoFill: %d/%d players.\n", currentCount, FConfiguration::AutoFillTargetPlayerCount);
             }
         }

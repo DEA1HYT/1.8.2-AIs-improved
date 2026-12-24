@@ -4,6 +4,7 @@
 #include "../../Four_E_Zero_H/Public/Finders.h"
 #include "../../Four_E_Zero_H/Public/GUI.h"
 #include "../../Four_E_Zero_H/Public/BotAI.h"
+#include "../../Four_E_Zero_H/Public/Admin.h"
 #include "../../FortniteGame/Public/BattleRoyaleGamePhaseLogic.h"
 #include "../../FortniteGame/Public/FortGameMode.h"
 
@@ -476,6 +477,7 @@ void ServerReplicateActors(UNetDriver* Driver, float DeltaSeconds)
 void UNetDriver::TickFlush(UNetDriver* Driver, float DeltaSeconds)
 {
     BotAI::GameThreadTick();
+    Admin::GameThreadTick();
 
     if (VersionInfo.FortniteVersion >= 25.20)
     {
@@ -555,6 +557,7 @@ uint64_t ServerReplicateActors_;
 void UNetDriver::TickFlush__RepGraph(UNetDriver* Driver, float DeltaSeconds)
 {
     BotAI::GameThreadTick();
+    Admin::GameThreadTick();
 
     if (Driver->ReplicationDriver)
     {
@@ -667,6 +670,7 @@ void SendClientMoveAdjustments(UNetDriver* Driver)
 void UNetDriver::TickFlush__Iris(UNetDriver* Driver, float DeltaSeconds)
 {
     BotAI::GameThreadTick();
+    Admin::GameThreadTick();
 
     if (VersionInfo.FortniteVersion >= 25.20)
     {

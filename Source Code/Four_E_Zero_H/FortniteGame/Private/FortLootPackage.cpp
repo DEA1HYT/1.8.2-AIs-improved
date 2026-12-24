@@ -116,6 +116,14 @@ void UFortLootPackage::SetupLDSForPackage(TArray<FFortItemEntry*>& LootDrops, SD
                 continue;
         }
 
+        // No Scoped AR in supply drop loot.
+        if (TierGroup.ToString().find("SupplyDrop") != std::string::npos)
+        {
+            auto Def = Val->ItemDefinition.Get();
+            if (Def && strstr(Def->Name.ToString().c_str(), "WID_Assault_Surgical_Athena") != nullptr)
+                continue;
+        }
+
         LPGroups.Add(Val);
     }
 

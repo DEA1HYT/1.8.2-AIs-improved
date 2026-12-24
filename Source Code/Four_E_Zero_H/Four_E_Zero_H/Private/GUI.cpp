@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "../Public/Admin.h"
 #include "../Public/GUI.h"
 #include "../../FortniteGame/Public/BattleRoyaleGamePhaseLogic.h"
 #include "../../FortniteGame/Public/BuildingSMActor.h"
@@ -275,6 +276,12 @@ void GUI::Init()
                 ImGui::EndTabItem();
             }
 
+            if (ImGui::BeginTabItem("Players"))
+            {
+                SelectedUI = 6;
+                ImGui::EndTabItem();
+            }
+
             if (ImGui::TabItemButton("Made by Sarah (@ustruct on Discord)"))
                 ImGui::EndTabItem();
 
@@ -337,6 +344,16 @@ void GUI::Init()
                 else
                     UKismetSystemLibrary::ExecuteConsoleCommand(UWorld::GetWorld(), FString(L"startaircraft"), nullptr);
             }
+
+            if (ImGui::Button("Restart"))
+                Admin::Restart();
+            ImGui::SameLine();
+            {
+                bool bAuto = Admin::bAutoRestart;
+                if (ImGui::Checkbox("Auto restart when everyone leaves", &bAuto))
+                    Admin::bAutoRestart = bAuto;
+            }
+            ImGui::TextWrapped("%s", Admin::GetSnapshot().LastMessage.c_str());
 
             ImGui::InputText("Console Command", commandBuffer, 1024);
 
@@ -409,6 +426,92 @@ void GUI::Init()
                 Events::StartEvent();
 
             break;
+        case 6:
+        {
+            const auto Snapshot = Admin::GetSnapshot();
+            if (Snapshot.Players.empty())
+            {
+                ImGui::Text("No real players yet.");
+                break;
+            }
+
+            static int Picked = 0;
+            static bool bAll = false;
+            if (Picked >= (int)Snapshot.Players.size())
+                Picked = 0;
+
+            ImGui::Checkbox("Apply to all players", &bAll);
+            for (int i = 0; i < (int)Snapshot.Players.size(); i++)
+            {
+                const auto& P = Snapshot.Players[i];
+                const std::string Label = P.Name + " (team " + std::to_string(P.Team) + (P.bAlive ? ")" : ", dead)") + "##" + std::to_string(i);
+                if (ImGui::Selectable(Label.c_str(), Picked == i))
+                    Picked = i;
+            }
+
+            auto Each = [&](auto Action)
+            {
+                for (int i = 0; i < (int)Snapshot.Players.size(); i++)
+                    if (bAll || i == Picked)
+                        Action(Snapshot.Players[i].Controller);
+            };
+
+            static int Health = 100, Shield = 100, Count = 1;
+            static char Item[256] = "WID_Sniper_AMR_Athena_SR_Ore_T03";
+            static char NewName[64] = "";
+
+            ImGui::SliderInt("Health", &Health, 1, 100);
+            ImGui::SliderInt("Shield", &Shield, 0, 100);
+            if (ImGui::Button("Set health and shield"))
+                Each([&](void* C) { Admin::SetVitals(C, (float)Health, (float)Shield); });
+            if (ImGui::Button("God on"))
+                Each([](void* C) { Admin::God(C, true); });
+            ImGui::SameLine();
+            if (ImGui::Button("God off"))
+                Each([](void* C) { Admin::God(C, false); });
+
+            ImGui::InputText("Item ID", Item, sizeof(Item));
+            ImGui::InputInt("Amount", &Count);
+            if (Count < 1)
+                Count = 1;
+            if (ImGui::Button("Give item"))
+                Each([&](void* C) { Admin::Give(C, Item, Count); });
+            ImGui::SameLine();
+            if (ImGui::Button("Max materials"))
+                Each([](void* C)
+                {
+                    for (auto Name : { "WoodItemData", "StoneItemData", "MetalItemData" })
+                        Admin::Give(C, Name, 999);
+                });
+            ImGui::SameLine();
+            if (ImGui::Button("Max ammo"))
+                Each([](void* C)
+                {
+                    for (auto Name : { "AthenaAmmoDataBulletsLight", "AthenaAmmoDataBulletsMedium", "AthenaAmmoDataBulletsHeavy",
+                                       "AthenaAmmoDataShells", "AmmoDataRockets" })
+                        Admin::Give(C, Name, 999);
+                });
+
+            if (ImGui::Button("Launch into sky"))
+                Each([](void* C) { Admin::Launch(C); });
+            ImGui::SameLine();
+            if (ImGui::Button("Bring others here"))
+                for (const auto& P : Snapshot.Players)
+                    if (P.Controller != Snapshot.Players[Picked].Controller)
+                        Admin::TeleportTo(P.Controller, Snapshot.Players[Picked].Controller);
+            if (ImGui::Button("Chest"))
+                Each([](void* C) { Admin::SpawnChest(C); });
+            ImGui::SameLine();
+            if (ImGui::Button("Supply drop"))
+                Each([](void* C) { Admin::SpawnSupplyDrop(C, 3000.f); });
+
+            ImGui::InputText("New name", NewName, sizeof(NewName));
+            if (ImGui::Button("Rename selected") && NewName[0])
+                Admin::Rename(Snapshot.Players[Picked].Controller, NewName);
+
+            ImGui::TextWrapped("%s", Snapshot.LastMessage.c_str());
+            break;
+        }
         case 5:
         {
             static const char* Names[6] = { "Stupid", "Bad", "Normal", "Ok", "Pro", "Extreme" };

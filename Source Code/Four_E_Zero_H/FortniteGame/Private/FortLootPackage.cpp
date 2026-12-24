@@ -4,6 +4,7 @@
 #include "../Public/BuildingContainer.h"
 #include "../Public/FortGameMode.h"
 #include "../Public/FortKismetLibrary.h"
+#include "../Public/LootControl.h"
 
 struct FFortLootLevelData
 {
@@ -130,7 +131,7 @@ void UFortLootPackage::SetupLDSForPackage(TArray<FFortItemEntry*>& LootDrops, SD
     if (LPGroups.Num() == 0)
         return;
 
-    auto LootPackage = PickWeighted(LPGroups, [](float Total) { return ((float)rand() / 32767.f) * Total; });
+    auto LootPackage = LootControl::Pick(LPGroups, TierGroup);
     if (!LootPackage)
         return;
 

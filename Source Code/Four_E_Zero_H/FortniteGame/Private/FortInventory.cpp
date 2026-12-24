@@ -618,6 +618,15 @@ void SetPhantomReserveAmmo(UFortWorldItem* Item, unsigned int PhantomReserveAmmo
     Item->ItemEntry.bIsDirty = true;
 }
 
+// Looks among loaded objects by short name, then loads by full path if one is given.
+static const UFortItemDefinition* FindItemByName(const char* Name, const wchar_t* Path)
+{
+    auto Found = TUObjectArray::FindObject<UFortItemDefinition>(Name);
+    if (!Found && Path)
+        Found = FindObject<UFortItemDefinition>(Path);
+    return Found;
+}
+
 void SpawnPickup_(UObject* Object, FFrame& Stack, AFortPickupAthena** Ret)
 {
     UFortItemDefinition* ItemDefinition;
@@ -635,42 +644,53 @@ void SpawnPickup_(UObject* Object, FFrame& Stack, AFortPickupAthena** Ret)
     const int LoadedAmmo = ItemDefinition && ItemDefinition->IsA<UFortWeaponItemDefinition>()
         ? AFortInventory::GetStats((UFortWeaponItemDefinition*)ItemDefinition)->ClipSize : 0;
 
-    *Ret = AFortInventory::SpawnPickup(Position, ItemDefinition, NumberToSpawn, LoadedAmmo,
-                                       EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+    // No Scoped AR from supply drops.
+    const bool bScopedAR = ItemDefinition && strstr(ItemDefinition->Name.ToString().c_str(), "WID_Assault_Surgical_Athena") != nullptr;
 
-    // SpawnPickup is called by the supply-drop actor for its contents. Roll only
-    // once per actor so a drop containing multiple normal items still has a 5% chance.
+    *Ret = bScopedAR ? nullptr : AFortInventory::SpawnPickup(Position, ItemDefinition, NumberToSpawn, LoadedAmmo,
+        EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+
+    // Roll the bonus items only once per supply drop, however many items it holds.
     static std::unordered_set<UObject*> ProcessedSupplyDrops;
     if (!Object || !ProcessedSupplyDrops.insert(Object).second)
         return;
 
-    if ((rand() % 100) >= 5)
-        return;
-
-    static auto Zapotron = FindObject<UFortItemDefinition>(L"WID_Sniper_AMR_Athena_SR_Ore_T03");
-    static auto EnergyCells = FindObject<UFortItemDefinition>(L"AthenaAmmoDataEnergyCell");
-
-    if (!Zapotron || !EnergyCells)
+    if ((rand() % 100) < 10)   // Zapotron: 10%
     {
-        static bool bLoggedMissingZapotronAssets = false;
-        if (!bLoggedMissingZapotronAssets)
+        auto Zapotron = FindItemByName("WID_Sniper_AMR_Athena_SR_Ore_T03",
+            L"/Game/Athena/Items/Weapons/WID_Sniper_AMR_Athena_SR_Ore_T03.WID_Sniper_AMR_Athena_SR_Ore_T03");
+        auto EnergyCells = FindItemByName("AthenaAmmoDataEnergyCell",
+            L"/Game/Athena/Items/Ammo/AthenaAmmoDataEnergyCell.AthenaAmmoDataEnergyCell");
+
+        if (Zapotron && EnergyCells)
         {
-            printf("[SUPPLY DROP] Zapotron bonus disabled: missing Zapotron (%s) or Energy Cell (%s) item definition.\n",
-                Zapotron ? "found" : "missing", EnergyCells ? "found" : "missing");
-            bLoggedMissingZapotronAssets = true;
+            const int ZapotronClip = Zapotron->IsA<UFortWeaponItemDefinition>()
+                ? AFortInventory::GetStats((UFortWeaponItemDefinition*)Zapotron)->ClipSize : 0;
+
+            AFortInventory::SpawnPickup(Position, Zapotron, 1, ZapotronClip,
+                EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+            AFortInventory::SpawnPickup(Position + FVector(35.f, 0.f, 0.f), EnergyCells, 18, 0,
+                EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+            printf("[SUPPLY DROP] Zapotron spawned with 18 Energy Cells.\n");
         }
-        return;
+        else
+            printf("[SUPPLY DROP] Zapotron skipped: weapon %s, Energy Cells %s.\n",
+                Zapotron ? "found" : "missing", EnergyCells ? "found" : "missing");
     }
 
-    const int ZapotronClip = Zapotron->IsA<UFortWeaponItemDefinition>()
-        ? AFortInventory::GetStats((UFortWeaponItemDefinition*)Zapotron)->ClipSize : 0;
+    if ((rand() % 100) < 3)    // Vindertech pickaxe: 3%
+    {
+        auto Pickaxe = FindItemByName("WID_Harvest_Pickaxe_SR_T06", nullptr);
 
-    AFortInventory::SpawnPickup(Position, Zapotron, 1, ZapotronClip,
-        EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
-    AFortInventory::SpawnPickup(Position + FVector(35.f, 0.f, 0.f), EnergyCells, 18, 0,
-        EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
-
-    printf("[SUPPLY DROP] Rare Zapotron drop spawned with 18 Energy Cells.\n");
+        if (Pickaxe)
+        {
+            AFortInventory::SpawnPickup(Position + FVector(-35.f, 0.f, 0.f), Pickaxe, 1, 0,
+                EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+            printf("[SUPPLY DROP] Vindertech pickaxe spawned.\n");
+        }
+        else
+            printf("[SUPPLY DROP] Vindertech pickaxe skipped: WID_Harvest_Pickaxe_SR_T06 is not loaded.\n");
+    }
 }
 
 void RemoveInventoryStateValue()

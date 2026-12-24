@@ -184,8 +184,11 @@ namespace Admin
     {
         WithPlayer(Controller, [Health, Shield](AFortPlayerControllerAthena*, AFortPlayerPawnAthena* Pawn)
         {
-            Pawn->SetHealth(Health);
-            Pawn->SetShield(Shield);
+            // Game calls need writable values, and lambda captures are const.
+            float NewHealth = Health;
+            float NewShield = Shield;
+            Pawn->SetHealth(NewHealth);
+            Pawn->SetShield(NewShield);
             Say("Set health and shield");
         });
     }

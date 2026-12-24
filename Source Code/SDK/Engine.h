@@ -107,7 +107,7 @@ namespace SDK
             return VersionInfo.FortniteVersion >= 20.00 ? 0x18 : 0xc;
         }
 
-        FVector& operator=(FVector& Rhs)
+        FVector& operator=(const FVector& Rhs)
         {
             memcpy((PBYTE)this, (const PBYTE)&Rhs, Size());
             return *this;

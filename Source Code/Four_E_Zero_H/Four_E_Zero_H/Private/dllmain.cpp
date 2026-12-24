@@ -148,6 +148,10 @@ void Main()
         }
 
         CreateThread(0, 0, (LPTHREAD_START_ROUTINE)GUI::Init, 0, 0, 0);
+
+        // Hold the server setup until Start Server is pressed in the panel.
+        while (!GUI::bStartRequested)
+            Sleep(100);
     }
 
     if (wcscmp(FConfiguration::Playlist, L"/DurianPlaylist/Playlist/Playlist_Durian.Playlist_Durian") == 0)

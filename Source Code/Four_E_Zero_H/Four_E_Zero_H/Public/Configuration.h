@@ -161,6 +161,7 @@ struct FConfiguration
 
     static inline auto bKeepInventory = false;
     static inline auto AutoFillTargetPlayerCount = 50;
+    static inline auto BotCount = 49;
 
     static inline auto HotDropPoi = "";
 

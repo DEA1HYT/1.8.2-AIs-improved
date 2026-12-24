@@ -269,6 +269,12 @@ void GUI::Init()
                 ImGui::EndTabItem();
             }
 
+            if (ImGui::BeginTabItem("Bots"))
+            {
+                SelectedUI = 5;
+                ImGui::EndTabItem();
+            }
+
             if (ImGui::TabItemButton("Made by Sarah (@ustruct on Discord)"))
                 ImGui::EndTabItem();
 
@@ -304,6 +310,18 @@ void GUI::Init()
                 ImGui::EndChild();
                 ImGui::Spacing();
             }
+
+            if (gsStatus <= Joinable)
+            {
+                ImGui::Text("Mode (pick before players join):");
+                ImGui::RadioButton("Solo", &FConfiguration::TeamSize, 1);
+                ImGui::SameLine();
+                ImGui::RadioButton("Duo", &FConfiguration::TeamSize, 2);
+                ImGui::SameLine();
+                ImGui::RadioButton("Squad", &FConfiguration::TeamSize, 4);
+            }
+            else
+                ImGui::Text("Mode: %s", FConfiguration::TeamSize == 4 ? "Squad" : (FConfiguration::TeamSize == 2 ? "Duo" : "Solo"));
 
             if (gsStatus <= Joinable)
                 ImGui::Checkbox("Lategame", &FConfiguration::bLateGame);
@@ -391,6 +409,24 @@ void GUI::Init()
                 Events::StartEvent();
 
             break;
+        case 5:
+        {
+            static const char* Names[6] = { "Stupid", "Bad", "Normal", "Ok", "Pro", "Extreme" };
+            static const char* About[6] = {
+                "Very slow to react, can barely aim, never builds.",
+                "Slow and inaccurate, never builds.",
+                "Ramp rushes, strafes and skybases.",
+                "Sharper aim, rushes more often.",
+                "Fast, accurate, builds quickly.",
+                "Near-instant reactions and almost never misses."
+            };
+
+            if (ImGui::SliderInt("Skill", &FConfiguration::BotDifficulty, 0, 5, Names[FConfiguration::BotDifficulty], ImGuiSliderFlags_NoInput))
+                FConfiguration::ApplyBotDifficulty();
+
+            ImGui::TextWrapped("%s", About[FConfiguration::BotDifficulty]);
+            break;
+        }
         case 3:
             ImGui::Checkbox("Infinite Materials", &FConfiguration::bInfiniteMats);
             ImGui::Checkbox("Infinite Ammo", &FConfiguration::bInfiniteAmmo);

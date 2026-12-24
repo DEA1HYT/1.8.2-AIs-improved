@@ -256,6 +256,47 @@ namespace BotAI
     };
 
     static std::map<void*, FBotBody> BotBodies;
+
+    // ======================= BOT ROLES / CELEBRATIONS =======================
+    static constexpr int kCamperPercent = 10;        // share of bots that are bush campers
+    static constexpr int kSkybaserPercent = 8;       // share of bots that are skybasers
+    static constexpr int kSkybaseLevels = 20;        // stairs to the top, about 77 m: raise or lower to match the sky limit
+    static constexpr double kDropReach = 4000.0;     // skybasers bridge to supply drops within 40 m (flat)
+    static constexpr int kPadChargeTicks = 60;       // 2 s for a jump pad to charge
+    static constexpr int kDanceTicks = 150;          // about 5 s
+    static constexpr double kSniperFightRange = 8000.0;
+
+    struct FBotDance { int Until = 0; bool bStarted = false; };
+    struct FBotCamp { bool bHasSpot = false; bool bSettled = false; FVector Spot{}; int PickedTick = 0; };
+    struct FBotSkybase
+    {
+        bool bActive = false, bOver = false;
+        int Stage = 0;               // 0 stairs up, 1 step down, 2 shoot out the top stair, 3 lay floor, 4 walk, 5 up there
+        int Level = 0, Dir = 0, StageTick = 0, Bridges = 0, CoverTick = 0;
+        double X = 0.0, Y = 0.0, BaseZ = 0.0, TopZ = 0.0;   // X/Y: centre of the piece being stood on / walked to
+        AActor* Last = nullptr;      // newest stair or floor
+        AActor* Cover[4] = {};
+
+        // jump pad escape
+        std::vector<std::pair<AActor*, float>> Pieces;   // stairs / floors and their last known health
+        int Escape = 0;              // 0 none, 1 pad charging, 2 flying
+        int EscapeTick = 0;
+        bool bDirectional = false;
+        double VX = 0.0, VY = 0.0, VZ = 0.0;
+        FVector Hold{};
+        AActor* Pad = nullptr;
+
+        // catching a supply drop
+        AActor* Drop = nullptr;
+        AActor* CatchFloor = nullptr;
+        double DropLastZ = 0.0;
+        int DropStill = 0, DropOpenTick = 0;
+    };
+
+    static std::map<void*, FBotDance> BotDances;     // keyed by controller
+    static std::map<void*, FBotCamp> BotCamps;       // keyed by pawn
+    static std::map<void*, FBotSkybase> BotSkybases; // keyed by pawn
+    static std::map<void*, double> BotGoDown;        // keyed by pawn: feet height to come down to
     struct FBotAimState
     {
         bool bInit = false;
@@ -5138,6 +5179,11 @@ namespace BotAI
 
         bDone = true;
 
+        BotDances.clear();
+        BotCamps.clear();
+        BotSkybases.clear();
+        BotGoDown.clear();
+
         int Healed = 0;
 
         for (int i = 0; i < GameState->PlayerArray.Num(); i++)
@@ -6331,6 +6377,10 @@ namespace BotAI
 
             GElimsCredited++;
             Settled.bCredited = true;
+
+            // a bot that got the kill dances on the spot
+            if (!bKillerIsHuman && Killer->HasbIsABot() && Killer->bIsABot && Killer->HasOwner() && Killer->Owner)
+                BotDances[(void*)Killer->Owner] = FBotDance{ GStormTick + kDanceTicks, false };
             Settled.Outcome = "'" + KillerName + "' got the elim";
 
             LogLine("[ELIM] '%s' eliminated '%s' with %s (%s) -- decided by %s (%s) | %s's kills: %d -> %d | %s.",
@@ -7340,7 +7390,13 @@ namespace BotAI
     static int BotGunScore(const UFortItemDefinition* Def)
     {
         const int Kind = BotGunKindOf(Def);
-        return Kind == BotGun_None ? -1 : Kind * 10 + BotGunRarity(Def);
+        if (Kind == BotGun_None)
+            return -1;
+
+        const int Base = Kind == BotGun_Rifle ? 80 : Kind == BotGun_Shotgun ? 70 : Kind == BotGun_Sniper ? 60 :
+            Kind == BotGun_Smg ? 40 : Kind == BotGun_Pistol ? 30 : 20;
+
+        return Base + BotGunRarity(Def);
     }
 
     static int BotGunMagazine(const UFortItemDefinition* Def)
@@ -14607,7 +14663,8 @@ namespace BotAI
         ClientLoc[1] = 2.f;
         ClientLoc[2] = 3.f;
 
-        Params[GSM_Flags] = 0;
+        const bool bHidden = BotCamps.count((void*)Pawn) && BotCamps[(void*)Pawn].bSettled;
+        Params[GSM_Flags] = bHidden ? 2 : 0;   // 2 = wants to crouch
         Params[GSM_Roll] = 0;
         *(uint32*)(Params + GSM_View) = View;
         Params[GSM_Mode] = Mode;
@@ -15609,6 +15666,21 @@ namespace BotAI
                 WorstCount = Entry.HasCount() ? (int)Entry.Count : 1;
                 WorstAmmo = Entry.HasLoadedAmmo() ? (int)Entry.LoadedAmmo : 0;
                 bHaveWorst = true;
+            }
+        }
+
+        // one gun of each kind: a second one of the same kind is only taken if it is better, and replaces the old one
+        if (Group == 0)
+        {
+            for (int e = 0; e < Entries.Num(); e++)
+            {
+                auto& Entry = Entries.Get(e, FFortItemEntry::Size());
+
+                if (BotGunKindOf(Entry.ItemDefinition) != BotGunKindOf(Def))
+                    continue;
+
+                if (BotGunScore(Entry.ItemDefinition) >= NewScore)
+                    return std::string();
             }
         }
 
@@ -16882,12 +16954,12 @@ namespace BotAI
         // columns: close, medium, far
         static const int Table[BotGun_KindCount][3] = {
             {   0,   0,   0 },   // none
-            {   0,  85,  60 },   // launcher (never up close, so it can't blow the bot up)
+            {   0,  60,  50 },   // launcher (never up close, so it can't blow the bot up)
             {   5,  50, 100 },   // sniper
             {  50,  30,  10 },   // pistol
             { 100,  30,   5 },   // shotgun
-            {  90,  60,  30 },   // SMG
-            {  40, 100,  90 },   // assault rifle
+            {  75,  60,  30 },   // SMG
+            {  40, 100,  60 },   // assault rifle
         };
 
         const int Band = Distance < kCloseRange ? 0 : (Distance < kFarRange ? 1 : 2);
@@ -16986,7 +17058,11 @@ namespace BotAI
 
     // ======================= BUILD FIGHTING (v2) =======================
     static constexpr double kStairForwardShift = 0.0;   // slide the stair along its tile if the probe says it sits off-centre
-    static constexpr int kBuildStepTicks = 3;           // ticks between pieces
+    static int BotBuildDelay()   // ticks between pieces: slower for weak bots, faster for strong ones
+    {
+        static const int Ticks[6] = { 8, 6, 3, 3, 2, 1 };
+        return Ticks[FConfiguration::BotDifficulty];
+    }
     static constexpr int kMaxRampLevels = 8;            // most levels a ramp can climb
     static constexpr int kPeeksPerFight = 3;            // edit-peeks before the fight ends
     static constexpr double kBuildCloseRange = 1200.0;  // under 12 m = close-range sequence
@@ -17182,6 +17258,9 @@ namespace BotAI
         int PeekWaitTick = -1;   // when the bot started waiting behind cover for an opening
         int PeekHoldUntil = 0;   // keep the window open at most until this tick
         int TargetLevels = 3;    // how many levels this fight climbs (re-worked out after every level)
+        bool bOnFloor = false;   // standing on a flat bridge piece, so the rush may turn
+        int Segments = 0;        // stairs + bridge pieces so far
+        int SeenTick = 0;        // last time the target was in view
     };
 
     static std::map<void*, FBotBuildFight> BotBuildFights;
@@ -17207,6 +17286,9 @@ namespace BotAI
 
         It->second.bActive = false;
         It->second.Front = FBuiltPiece{};
+
+        if (It->second.Mode != 2 && Pawn->K2_GetActorLocation().Z - BotHalfHeight(Pawn) > It->second.BaseZ + 400.0)
+            BotGoDown[(void*)Pawn] = It->second.BaseZ;
         It->second.NextTryTick = GStormTick + 120;   // 4 s before it may start another
 
         auto Body = BotBodies.find((void*)Pawn);
@@ -17219,77 +17301,78 @@ namespace BotAI
         }
     }
 
-    // Lifts / slides the bot towards F.ClimbX/Y/Feet by script (walking up the stairs does not work with this movement).
-    // Walks up the stair with the game's real movement. If the bot stalls, it falls back to a SLOW scripted climb
-    // (about run speed, no teleport flag) so clients see it move instead of snap.
-    static bool ClimbStairs(AFortPlayerPawnAthena* Pawn, FBotBody& Body, FBotBuildFight& F, const FVector& Loc, double Half)
+    static void SetBotMoveMode(AFortPlayerPawnAthena* Pawn, uint8 Mode)
     {
-        const double TargetZ = F.ClimbFeet + Half + 4.0;
-        const double Dx = F.ClimbX - Loc.X;
-        const double Dy = F.ClimbY - Loc.Y;
-        const double Dz = TargetZ - Loc.Z;
-        const double Flat = sqrt(Dx * Dx + Dy * Dy);
+        if (Pawn->HasCharacterMovement() && Pawn->CharacterMovement && Pawn->CharacterMovement->HasMovementMode() &&
+            Pawn->CharacterMovement->MovementMode != Mode)
+            Pawn->CharacterMovement->SetMovementMode(Mode, (uint8)0);
+    }
 
-        // the climb step just started: reset the stall tracking
-        if ((GStormTick - F.StepTick) <= 1)
+    static void SetBotVelocity(AFortPlayerPawnAthena* Pawn, double X, double Y, double Z)
+    {
+        if (Pawn->HasCharacterMovement() && Pawn->CharacterMovement && Pawn->CharacterMovement->HasVelocity())
         {
-            F.ClimbLastZ = Loc.Z;
-            F.ClimbStallTicks = 0;
+            FVector V(X, Y, Z);
+            Pawn->CharacterMovement->Velocity = V;
+        }
+    }
+
+    // Moves the bot along the centre line of the stair (or flat bridge piece) it just built. The height comes from the
+    // slope itself, not from the movement physics, so the bot cannot slide off, clip the side or fall part way up.
+    static bool ClimbStairs(AFortPlayerPawnAthena* Pawn, FBotBody& Body, FBotBuildFight& F, const FVector& Loc, double Half,
+        double StairGoal = 190.0)
+    {
+        static constexpr double kStep = 16.0;    // units per tick, about run speed
+
+        const bool bFlat = F.bOnFloor;
+        const double PZ = F.BaseZ + (double)F.Level * 384.0;
+
+        // position along the climb direction (S) and sideways from the centre line (Side)
+        const double Rx = Loc.X - F.StairCX;
+        const double Ry = Loc.Y - F.StairCY;
+        double S = Rx * F.DirX + Ry * F.DirY;
+        double Side = Rx * -F.DirY + Ry * F.DirX;
+
+        const double GoalS = bFlat ? 0.0 : StairGoal;
+
+        Body.bHasGoal = false;   // nothing else steers while climbing
+
+        // line up with the middle first, then go up
+        if (fabs(Side) > 1.0)
+            Side -= Side > 0.0 ? (Side < kStep ? Side : kStep) : (-Side < kStep ? -Side : kStep);
+
+        double Moved = 0.0;
+        if (fabs(Side) < 60.0 || S < -300.0)
+        {
+            const double Left = GoalS - S;
+            Moved = Left > kStep ? kStep : (Left < -kStep ? -kStep : Left);
+            S += Moved;
         }
 
-        if (Flat < 60.0 && fabs(Dz) < 40.0)
+        double Surface = PZ;
+        if (!bFlat)
         {
-            Body.bHasGoal = false;
-            F.ClimbStallTicks = 0;
-            return true;
+            // the line carries on downwards onto the previous stair, which has the same slope
+            Surface = PZ + 384.0 * (S + 256.0) / 512.0;
+            if (S < -256.0 && (F.Level == 0 || fabs(Loc.Z - Half - PZ) < 60.0))
+                Surface = PZ;
         }
 
-        // 1) walk towards the top of the stair with real movement
-        Body.bHasGoal = true;
-        Body.Goal = FVector(F.ClimbX, F.ClimbY, TargetZ);
-        Body.AcceptRadius = 40.f;
+        const double NX = F.StairCX + F.DirX * S - F.DirY * Side;
+        const double NY = F.StairCY + F.DirY * S + F.DirX * Side;
 
-        // 2) are we actually rising?
-        if (Loc.Z > F.ClimbLastZ + 4.0)
-        {
-            F.ClimbLastZ = Loc.Z;
-            F.ClimbStallTicks = 0;
-        }
-        else
-        {
-            F.ClimbStallTicks++;
-        }
+        // never jump up more than a small amount in one tick
+        double NZ = Surface + Half + 12.0;
+        const bool bStillRising = NZ > Loc.Z + 24.0;
+        if (bStillRising)
+            NZ = Loc.Z + 24.0;
 
-        // small hop to get over the first step lip
-        if (Dz > 60.0 && (F.ClimbStallTicks == 6 || F.ClimbStallTicks == 14))
-        {
-            FVector Hopup{};
-            Hopup.X = (Flat > 1.0) ? Dx / Flat * 120.0 : 0.0;
-            Hopup.Y = (Flat > 1.0) ? Dy / Flat * 120.0 : 0.0;
-            Hopup.Z = 520.0;
-            Pawn->LaunchCharacterJump(Hopup, false, nullptr, true);
-        }
+        FVector To(NX, NY, NZ);
+        Pawn->K2_SetActorLocation(To, false, (void*)nullptr, true);
+        SetBotMoveMode(Pawn, 1);
+        SetBotVelocity(Pawn, F.DirX * Moved * 30.0, F.DirY * Moved * 30.0, 0.0);
 
-        // 3) still stuck after ~0.7 s: slow scripted climb, ~420 units/s, NOT a teleport
-        if (F.ClimbStallTicks >= 20)
-        {
-            double NX = Loc.X, NY = Loc.Y, NZ = Loc.Z;
-
-            if (Flat > 1.0)
-            {
-                const double S = Flat < 14.0 ? Flat : 14.0;
-                NX += Dx / Flat * S;
-                NY += Dy / Flat * S;
-            }
-
-            if (Dz > 0.0)
-                NZ += Dz < 14.0 ? Dz : 14.0;
-
-            FVector To(NX, NY, NZ);
-            Pawn->K2_SetActorLocation(To, false, (void*)nullptr, false);   // last argument false = no teleport
-        }
-
-        return false;
+        return !bStillRising && fabs(GoalS - S) < 2.0 && fabs(Side) < 20.0;
     }
 
     // Is this player/bot an easy target right now?
@@ -17345,6 +17428,10 @@ namespace BotAI
         if (BodyIt == BotBodies.end())
             return false;
 
+        auto Sky = BotSkybases.find((void*)Pawn);
+        if (Sky != BotSkybases.end() && Sky->second.bActive)
+            return false;
+
         FBotBody& Body = BodyIt->second;
         FBotBuildFight& F = BotBuildFights[(void*)Pawn];
 
@@ -17386,6 +17473,12 @@ namespace BotAI
             const bool bWantsFight = bTargetVisible && Flat < 4500.0;
 
             if (!bUnderFire && !bWantsFight)
+                return false;
+
+            // Stupid and Bad never build; above that, how eagerly depends on the slider
+            static const int BuildChance[6] = { 0, 0, 70, 85, 100, 100 };
+            const int Chance = BuildChance[FConfiguration::BotDifficulty];
+            if (Chance == 0 || (!bUnderFire && rand() % 100 >= Chance))
                 return false;
 
             ResolveBuildSets();
@@ -17437,6 +17530,7 @@ namespace BotAI
             }
 
             F.bActive = true;
+            F.SeenTick = GStormTick;
             F.StepTick = GStormTick;
             F.NextActTick = GStormTick;
             F.EndTick = GStormTick + 30 * (F.Mode == 2 ? 16 : 30);   // ramps take longer than a box
@@ -17450,7 +17544,14 @@ namespace BotAI
         }
 
         // ---------------- running ----------------
-        if (GStormTick > F.EndTick || Life <= 0.f || Target->GetHealth() <= 0.f)
+        if (bTargetVisible)
+            F.SeenTick = GStormTick;
+
+        // a rush does not time out while the enemy is still close
+        if (F.Mode == 1 && Flat < 6000.0 && F.EndTick < GStormTick + 150)
+            F.EndTick = GStormTick + 150;
+
+        if (GStormTick - F.SeenTick > 450 || GStormTick > F.EndTick || Life <= 0.f || Target->GetHealth() <= 0.f)
         {
             if (F.Mode == 2 && F.Front.Actor && ActorIsLive((const UObject*)F.Front.Actor))
                 F.Front.Actor->K2_DestroyActor();   // a box opens when it is over
@@ -17490,6 +17591,13 @@ namespace BotAI
         // and (once) the rotation the next stairs are placed with.
         auto ProbeStair = [&](double CX, double CY, double PZ) -> bool
             {
+                if (GStairCalibrated)
+                {
+                    F.StairCX = CX;
+                    F.StairCY = CY;
+                    return true;
+                }
+
                 static const double DX[4] = { 1.0, 0.0, -1.0, 0.0 };
                 static const double DY[4] = { 0.0, 1.0, 0.0, -1.0 };
                 double H[4] = { -99999.0, -99999.0, -99999.0, -99999.0 };
@@ -17561,6 +17669,58 @@ namespace BotAI
             };
 
         const bool bTime = GStormTick >= F.NextActTick;
+
+        // Decides the next piece of a ramp rush: another stair, a flat bridge piece, or "arrived".
+        auto NextSegment = [&]()
+            {
+                const FVector TL = Target->K2_GetActorLocation();
+                const double Dx = TL.X - F.StairCX;
+                const double Dy = TL.Y - F.StairCY;
+                const double Top = F.BaseZ + (double)F.Level * 384.0;
+
+                const bool bNear = fabs(Dx) <= 768.0 && fabs(Dy) <= 768.0;
+                const bool bNeedUp = Top < (TL.Z - Half) + 100.0 && F.Level < kMaxRampLevels;
+
+                F.Mode = 1;
+                F.Tile = FVector(F.StairCX, F.StairCY, 0.0);
+                F.NextActTick = GStormTick + 2;
+
+                if ((bNear && !bNeedUp) || F.Segments >= 20)
+                {
+                    F.Step = 20;   // over the enemy: no wall, shoot down at them
+                    return;
+                }
+
+                int Want;
+                if (fabs(Dx) >= fabs(Dy)) Want = (Dx >= 0.0) ? 0 : 2;
+                else Want = (Dy >= 0.0) ? 1 : 3;
+
+                const int Now = fabs(F.DirX) > 0.5 ? (F.DirX > 0.0 ? 0 : 2) : (F.DirY > 0.0 ? 1 : 3);
+
+                // you can only leave the top of a stair going forwards, so turns happen on a flat piece
+                const bool bCanTurn = F.bOnFloor || Want == Now;
+
+                if (bCanTurn)
+                    SetBuildDir(F, Want);
+
+                F.Step = (bCanTurn && bNeedUp) ? 0 : 4;
+            };
+
+        if (F.Mode == 1 && F.Step == 20)
+        {
+            Body.bHasGoal = false;
+            SetBotVelocity(Pawn, 0.0, 0.0, 0.0);
+
+            const FVector TL = Target->K2_GetActorLocation();
+
+            if (bTime && (fabs(TL.X - F.StairCX) > 1100.0 || fabs(TL.Y - F.StairCY) > 1100.0 || TL.Z - Half > Loc.Z - Half + 250.0))
+            {
+                F.Segments = 0;
+                NextSegment();   // they moved: keep rushing
+            }
+
+            return true;
+        }
 
         // ============ steps shared by every mode: edit-peek loop (10-13) ============
         // ============ steps shared by every mode: edit-peek loop (10-13) ============
@@ -17711,8 +17871,10 @@ namespace BotAI
                 F.PlacedYaw = F.DirYaw + GStairYawOffset;
                 Put(Set.Stair, F.StairCX, F.StairCY, Z, F.PlacedYaw);
 
+                F.bOnFloor = false;
+                F.Segments++;
                 F.Step = 1;
-                F.NextActTick = GStormTick + kBuildStepTicks;
+                F.NextActTick = GStormTick + BotBuildDelay();
                 break;
 
             case 1:   // find which way it rises, wall on the high edge
@@ -17741,22 +17903,33 @@ namespace BotAI
                 if (ClimbStairs(Pawn, Body, F, Loc, Half))
                 {
                     F.Level++;
-                    F.Tile = FVector(F.StairCX, F.StairCY, 0.0);
-                    F.NextActTick = GStormTick + 2;
-                    {
-                        // the enemy may have built higher (or dropped): work the height out again
-                        const FVector TL = Target->K2_GetActorLocation();
-                        int Need = (int)ceil(((TL.Z - Half) - F.BaseZ) / 384.0) + 2;
-                        if (Need < 3) Need = 3;
-                        if (Need > kMaxRampLevels) Need = kMaxRampLevels;
-                        F.TargetLevels = Need;
-                    }
-
-                    F.Step = (F.Level >= F.TargetLevels) ? 3 : 0;
+                    NextSegment();
                 }
-                else if ((GStormTick - F.StepTick) > 60)
+                else if ((GStormTick - F.StepTick) > 150)
                 {
                     Abort("the climb took too long");
+                    return false;
+                }
+                break;
+
+            case 4:   // flat bridge piece in the tile ahead, at the height the bot is standing
+                if (!bTime) break;
+
+                F.StairCX = F.Tile.X + F.DirX * 512.0;
+                F.StairCY = F.Tile.Y + F.DirY * 512.0;
+                Put(Set.Floor, F.StairCX, F.StairCY, Z, F.DirYaw);
+                F.bOnFloor = true;
+                F.Segments++;
+                F.Step = 5;
+                F.StepTick = GStormTick;
+                break;
+
+            case 5:   // walk onto it
+                if (ClimbStairs(Pawn, Body, F, Loc, Half))
+                    NextSegment();
+                else if ((GStormTick - F.StepTick) > 150)
+                {
+                    Abort("could not cross the bridge piece");
                     return false;
                 }
                 break;
@@ -17783,7 +17956,7 @@ namespace BotAI
                 F.Front = Put(Set.Wall, F.Tile.X + F.DirX * 256.0, F.Tile.Y + F.DirY * 256.0, Z, F.DirYaw);
                 Body.bHasGoal = false;
                 F.Step = 1;
-                F.NextActTick = GStormTick + kBuildStepTicks;
+                F.NextActTick = GStormTick + BotBuildDelay();
                 break;
 
             case 1:   // stair in its own tile
@@ -17795,7 +17968,7 @@ namespace BotAI
                 Put(Set.Stair, F.StairCX, F.StairCY, Z, F.PlacedYaw);
 
                 F.Step = 2;
-                F.NextActTick = GStormTick + kBuildStepTicks;
+                F.NextActTick = GStormTick + BotBuildDelay();
                 break;
 
             case 2:   // probe, wall on top of the high edge
@@ -17836,7 +18009,7 @@ namespace BotAI
                         F.NextActTick = GStormTick + 6;
                     }
                 }
-                else if ((GStormTick - F.StepTick) > 60)
+                else if ((GStormTick - F.StepTick) > 150)
                 {
                     Abort("the climb took too long");
                     return false;
@@ -17864,7 +18037,7 @@ namespace BotAI
                     F.Front = Wall;   // the wall towards the enemy is the one that gets edited
 
                 F.Step++;
-                F.NextActTick = GStormTick + kBuildStepTicks;
+                F.NextActTick = GStormTick + BotBuildDelay();
             }
         }
         else if (F.Step == 4)
@@ -17889,6 +18062,848 @@ namespace BotAI
         }
 
         return true;
+    }
+
+    // ======================= DANCE / BUSH CAMP / SKYBASE =======================
+    static int BotHeldKind(AFortPlayerPawnAthena* Pawn)
+    {
+        if (!Pawn->HasCurrentWeapon() || !Pawn->CurrentWeapon)
+            return BotGun_None;
+
+        auto Held = (AFortWeapon*)Pawn->CurrentWeapon;
+        if (!Held->HasWeaponData() || !Held->WeaponData)
+            return BotGun_None;
+
+        return BotGunKindOf((const UFortItemDefinition*)Held->WeaponData);
+    }
+
+    // Gives a camper its shotgun / a skybaser its sniper if looting did not turn one up.
+    static void EnsureRoleGun(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PS, int Kind, const wchar_t* Path)
+    {
+        auto Inventory = Controller->WorldInventory;
+        if (!Inventory)
+            return;
+
+        auto& Entries = Inventory->Inventory.ReplicatedEntries;
+        for (int e = 0; e < Entries.Num(); e++)
+            if (BotGunKindOf(Entries.Get(e, FFortItemEntry::Size()).ItemDefinition) == Kind)
+                return;
+
+        auto Def = FindObject<UFortItemDefinition>(Path);
+        if (!Def)
+        {
+            LogLine("[ROLE] '%s': could not load its role weapon.", SafeNameOf(PS).c_str());
+            return;
+        }
+
+        Inventory->GiveItem(Def, 1, BotGunMagazine(Def));
+        GiveBotSpareRounds(Inventory, Def);
+        BotInventories[(void*)PS] = Inventory;
+    }
+
+    static bool TickBotDance(AFortPlayerControllerAthena* Controller, AFortPlayerPawnAthena* Pawn, bool bInStorm)
+    {
+        auto It = BotDances.find((void*)Controller);
+        if (It == BotDances.end())
+            return false;
+
+        if (GStormTick >= It->second.Until || bInStorm)
+        {
+            if (It->second.bStarted)
+            {
+                if (auto Fn = (UFunction*)Pawn->GetFunction("StopAnimMontage"))
+                {
+                    alignas(16) uint8 Params[0x40] = {};
+                    CallFnGuarded((UObject*)Pawn, Fn, Params);
+                }
+            }
+
+            BotDances.erase(It);
+            return false;
+        }
+
+        // the dance must not count against a ramp rush's time limits
+        auto Fight = BotBuildFights.find((void*)Pawn);
+        if (Fight != BotBuildFights.end() && Fight->second.bActive)
+        {
+            Fight->second.StepTick = GStormTick;
+            Fight->second.SeenTick = GStormTick;
+        }
+
+        BotCamps.erase((void*)Pawn);   // stand up to dance
+
+        auto Body = BotBodies.find((void*)Pawn);
+        if (Body != BotBodies.end())
+        {
+            Body->second.bHasGoal = false;
+            Body->second.ProgressTick = -1;
+            Body->second.StuckTick = -1;
+        }
+
+        if (!It->second.bStarted)
+        {
+            It->second.bStarted = true;
+
+            auto Fire = BotFire.find(Pawn);
+            if (Fire != BotFire.end())
+            {
+                BotTrigger(Pawn, false);
+                BotFire.erase(Fire);
+            }
+
+            BotStopAiming((::AAIController*)Controller);
+            SetBotVelocity(Pawn, 0.0, 0.0, 0.0);
+
+            auto Dance = (UObject*)FindObject<UObject>(L"/Game/Athena/Items/Cosmetics/Dances/EID_DanceMoves.EID_DanceMoves");
+
+            if (Dance && IsPlayerControllerBot((AActor*)Controller))
+            {
+                if (Controller->HasMyFortPawn() && !Controller->MyFortPawn)
+                    Controller->MyFortPawn = Pawn;
+
+                Controller->ServerPlayEmoteItem(Dance, 0.f);
+            }
+        }
+
+        return true;
+    }
+
+    // Comes down from a ramp or skybase without walking off the edge and taking fall damage.
+    static bool TickBotGoDown(AFortPlayerPawnAthena* Pawn)
+    {
+        auto It = BotGoDown.find((void*)Pawn);
+        if (It == BotGoDown.end())
+            return false;
+
+        const double Half = BotHalfHeight(Pawn);
+        const FVector Loc = Pawn->K2_GetActorLocation();
+
+        if (Loc.Z - Half <= It->second + 20.0)
+        {
+            SetBotMoveMode(Pawn, 1);
+            BotGoDown.erase(It);
+            return false;
+        }
+
+        SetBotMoveMode(Pawn, 5);   // flying, so floor snapping doesn't pull it back up
+        SetBotVelocity(Pawn, 0.0, 0.0, 0.0);
+
+        FVector To(Loc.X, Loc.Y, Loc.Z - 20.0);
+        Pawn->K2_SetActorLocation(To, false, (void*)nullptr, true);
+
+        auto Body = BotBodies.find((void*)Pawn);
+        if (Body != BotBodies.end())
+            Body->second.bHasGoal = false;
+
+        return true;
+    }
+
+    static FVector FindBushSpot(UWorld* World, const FVector& MyLoc)
+    {
+        static std::vector<FVector> Bushes;
+        static int LastScan = -100000;
+
+        if (GStormTick < LastScan || GStormTick - LastScan > 1800)   // rescan once a minute
+        {
+            LastScan = GStormTick;
+            Bushes.clear();
+
+            static auto BaseClass = FindClass("BuildingSMActor");
+            TArray<AActor*> All;
+            if (BaseClass)
+                UGameplayStatics::GetAllActorsOfClass(World, BaseClass, &All);
+
+            for (int i = 0; i < All.Num(); i++)
+            {
+                if (!All[i])
+                    continue;
+
+                const std::string Name = LowerObjectName((const UObject*)All[i]);
+                if (Name.find("bush") != std::string::npos || Name.find("shrub") != std::string::npos)
+                    Bushes.push_back(All[i]->K2_GetActorLocation());
+            }
+
+            All.Free();
+            LogLine("[ROLE] Found %d bush(es) for campers.", (int)Bushes.size());
+        }
+
+        FVector Best = MyLoc;   // no bush nearby: crouch and wait right here
+        double BestDist = 8000.0 * 8000.0;
+
+        for (auto& B : Bushes)
+        {
+            const double Dx = B.X - MyLoc.X, Dy = B.Y - MyLoc.Y;
+            if (Dx * Dx + Dy * Dy < BestDist && fabs(B.Z - MyLoc.Z) < 600.0)
+            {
+                BestDist = Dx * Dx + Dy * Dy;
+                Best = B;
+            }
+        }
+
+        return Best;
+    }
+
+    // Returns true while the camper is walking to its bush or hiding in it.
+    static bool TickBotCamp(UWorld* World, AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PS,
+        AFortPlayerPawnAthena* Pawn, AFortPlayerPawnAthena* Target, const FVector& MyLoc, bool bStorm)
+    {
+        if ((int)(BotPersonalSeed((void*)Pawn) % 100) >= kCamperPercent || !BotHasAnyGun(Controller))
+            return false;
+
+        auto Hurt = BotLastDamager.find((void*)Controller);
+        const bool bHit = Hurt != BotLastDamager.end() && (GStormTick - Hurt->second.second) < 150;
+
+        bool bClose = false;
+        if (Target && Target->GetHealth() > 0.f)
+        {
+            const FVector T = Target->K2_GetActorLocation();
+            const double Dx = T.X - MyLoc.X, Dy = T.Y - MyLoc.Y;
+            bClose = Dx * Dx + Dy * Dy < 1200.0 * 1200.0;
+        }
+
+        if (bStorm || bHit || bClose)
+        {
+            BotCamps.erase((void*)Pawn);   // jump out and fight
+            return false;
+        }
+
+        auto BodyIt = BotBodies.find((void*)Pawn);
+        if (BodyIt == BotBodies.end())
+            return false;
+
+        FBotCamp& Camp = BotCamps[(void*)Pawn];
+
+        if (!Camp.bHasSpot)
+        {
+            EnsureRoleGun(Controller, PS, BotGun_Shotgun,
+                L"/Game/Athena/Items/Weapons/WID_Shotgun_Standard_Athena_UC_Ore_T03.WID_Shotgun_Standard_Athena_UC_Ore_T03");
+            Camp.Spot = FindBushSpot(World, MyLoc);
+            Camp.bHasSpot = true;
+            Camp.PickedTick = GStormTick;
+        }
+
+        const double Dx = Camp.Spot.X - MyLoc.X, Dy = Camp.Spot.Y - MyLoc.Y;
+
+        // can't get there within 20 s: hide where it is
+        if (Dx * Dx + Dy * Dy < 90.0 * 90.0 || GStormTick - Camp.PickedTick > 600)
+            Camp.bSettled = true;
+
+        FBotBody& Body = BodyIt->second;
+
+        if (Camp.bSettled)
+        {
+            Body.bHasGoal = false;
+            Body.ProgressTick = -1;
+            Body.StuckTick = -1;
+        }
+        else
+        {
+            Body.bHasGoal = true;
+            Body.Goal = Camp.Spot;
+            Body.AcceptRadius = 60.f;
+        }
+
+        return true;
+    }
+
+    // Finds which way a freshly placed stair really rises, once per match, so later stairs are rotated correctly.
+    static void CalibrateStair(AFortPlayerPawnAthena* Pawn, double CX, double CY, double PZ, int Dir)
+    {
+        if (GStairCalibrated)
+            return;
+
+        static const double DX[4] = { 1.0, 0.0, -1.0, 0.0 };
+        static const double DY[4] = { 0.0, 1.0, 0.0, -1.0 };
+        double Best = -1e9, Lowest = 1e9;
+        int BestDir = -1;
+
+        for (int d = 0; d < 4; d++)
+        {
+            double G = 0.0;
+            if (!BotGroundBelow(Pawn, CX + DX[d] * 190.0, CY + DY[d] * 190.0, PZ + 700.0, PZ - 100.0, G))
+                continue;
+
+            if (G > Best) { Best = G; BestDir = d; }
+            if (G < Lowest) Lowest = G;
+        }
+
+        if (BestDir < 0 || Best - Lowest < 80.0)
+            return;
+
+        double Off = fmod((double)Dir * 90.0 + GStairYawOffset - (double)BestDir * 90.0, 360.0);
+        if (Off < 0.0) Off += 360.0;
+        GStairYawOffset = fmod(round(Off / 90.0) * 90.0, 360.0);
+        GStairCalibrated = true;
+    }
+
+    static void RemovePiece(AActor*& Piece)
+    {
+        if (Piece && ActorIsLive((const UObject*)Piece))
+            Piece->K2_DestroyActor();
+
+        Piece = nullptr;
+    }
+
+    // The jump pad trap items in this build: [0] = up, [1] = directional.
+    static const UFortItemDefinition* FindJumpPad(bool bDirectional)
+    {
+        static const UFortItemDefinition* Found[2] = {};
+        static bool bScanned = false;
+
+        if (!bScanned)
+        {
+            bScanned = true;
+
+            for (int i = 0; i < TUObjectArray::Num(); i++)
+            {
+                const UObject* O = TUObjectArray::GetObjectByIndex(i);
+                if (!O || !O->Class)
+                    continue;
+
+                const std::string Name = LowerObjectName(O);
+                if (Name.rfind("tid_", 0) != 0 || Name.find("floor") == std::string::npos ||
+                    (Name.find("jump") == std::string::npos && Name.find("launch") == std::string::npos))
+                    continue;
+
+                LogLine("[ROLE] Jump pad item found: %s", Name.c_str());
+
+                const int Slot = Name.find("direction") != std::string::npos ? 1 : 0;
+                if (!Found[Slot] || Name.find("athena") != std::string::npos)
+                    Found[Slot] = (const UFortItemDefinition*)O;
+            }
+
+            if (!Found[0] && !Found[1])
+                LogLine("[ROLE] No jump pad items are loaded: skybasers will still escape, but with no visible pad.");
+        }
+
+        return Found[bDirectional ? 1 : 0] ? Found[bDirectional ? 1 : 0] : Found[bDirectional ? 0 : 1];
+    }
+
+    // Has somebody shot a stair or floor of this skybase (or has one collapsed)?
+    static bool SkybaseIsUnderAttack(FBotSkybase& Sky)
+    {
+        for (auto& Piece : Sky.Pieces)
+        {
+            if (!Piece.first || !ActorIsLive((const UObject*)Piece.first))
+                return true;
+
+            const float Health = BuildingHealth(Piece.first);
+            if (Health >= 0.f && Health < Piece.second - 1.f)
+                return true;
+
+            if (Health >= 0.f)
+                Piece.second = Health;   // goes up while the piece is still building
+        }
+
+        return false;
+    }
+
+    // Place a pad, hang on while it charges, jump on it, land with no fall damage.
+    static void TickBotPadEscape(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PS, AFortPlayerPawnAthena* Pawn,
+        AFortPlayerPawnAthena* Target, const FVector& MyLoc, FBotSkybase& Sky)
+    {
+        const double Half = BotHalfHeight(Pawn);
+        SetBotMoveMode(Pawn, 5);   // flying: no gravity and no fall damage while this runs it
+
+        if (Sky.Escape == 0)
+        {
+            Sky.Escape = 1;
+            Sky.EscapeTick = GStormTick;
+            Sky.Hold = MyLoc;
+
+            auto Hurt = BotLastDamager.find((void*)Controller);
+            Sky.bDirectional = Target != nullptr || Hurt != BotLastDamager.end();
+
+            if (auto Def = FindJumpPad(Sky.bDirectional))
+            {
+                auto Deco = Def->Cast<UFortDecoItemDefinition>();
+                auto Class = Deco ? Deco->BlueprintClass.Get() : nullptr;
+
+                if (Class)
+                    Sky.Pad = (AActor*)SpawnPieceRaw(Class, FVector(MyLoc.X, MyLoc.Y, MyLoc.Z - Half), 0.0, Controller, PS);
+            }
+
+            LogLine("[ROLE] '%s' is bailing out of its skybase with a %s jump pad.", SafeNameOf(PS).c_str(),
+                Sky.bDirectional ? "directional" : "up");
+        }
+
+        if (Sky.Escape == 1)
+        {
+            SetBotVelocity(Pawn, 0.0, 0.0, 0.0);
+            Pawn->K2_SetActorLocation(Sky.Hold, false, (void*)nullptr, true);
+
+            if (GStormTick - Sky.EscapeTick < kPadChargeTicks)
+                return;
+
+            // away from the enemy
+            double Ax = Sky.Dir == 0 ? 1.0 : (Sky.Dir == 2 ? -1.0 : 0.0);
+            double Ay = Sky.Dir == 1 ? 1.0 : (Sky.Dir == 3 ? -1.0 : 0.0);
+
+            if (Target)
+            {
+                const FVector T = Target->K2_GetActorLocation();
+                const double Dx = MyLoc.X - T.X, Dy = MyLoc.Y - T.Y;
+                const double Len = sqrt(Dx * Dx + Dy * Dy);
+                if (Len > 1.0) { Ax = Dx / Len; Ay = Dy / Len; }
+            }
+
+            const double Push = Sky.bDirectional ? 28.0 : 10.0;   // units per tick
+            Sky.VX = Ax * Push;
+            Sky.VY = Ay * Push;
+            Sky.VZ = Sky.bDirectional ? 40.0 : 55.0;
+            Sky.Escape = 2;
+        }
+
+        Sky.VZ -= 2.5;
+        if (Sky.VZ < -30.0)
+            Sky.VZ = -30.0;
+
+        const double NX = MyLoc.X + Sky.VX, NY = MyLoc.Y + Sky.VY;
+        double NZ = MyLoc.Z + Sky.VZ;
+        double Ground = 0.0;
+
+        const bool bLanded = Sky.VZ < 0.0 &&
+            BotGroundBelow(Pawn, NX, NY, MyLoc.Z - Half + 20.0, NZ - Half - 20.0, Ground);
+
+        if (bLanded)
+            NZ = Ground + Half + 2.0;
+
+        FVector To(NX, NY, NZ);
+        Pawn->K2_SetActorLocation(To, false, (void*)nullptr, true);
+        SetBotVelocity(Pawn, Sky.VX * 30.0, Sky.VY * 30.0, bLanded ? 0.0 : Sky.VZ * 30.0);
+
+        if (bLanded || NZ < Sky.BaseZ - 5000.0)
+        {
+            SetBotMoveMode(Pawn, bLanded ? 1 : 3);
+            RemovePiece(Sky.Pad);
+            Sky.bActive = false;
+            Sky.bOver = true;   // one skybase per bot
+        }
+    }
+
+    // Bridges to a falling supply drop, catches it on a floor and loots it.
+    // Returns: 0 no drop to chase, 1 waiting for it (free to shoot), 2 busy building or walking.
+    static int TickBotDropCatch(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PS, FBotSkybase& Sky,
+        bool bCircleKnown, const FVector& Circle, double Radius)
+    {
+        static std::set<void*> Claimed;   // one skybaser per drop
+        static auto DropClass = FindClass("FortAthenaSupplyDrop");
+
+        auto World = UWorld::GetWorld();
+        if (!World || !DropClass)
+            return 0;
+
+        auto Forget = [&]()
+            {
+                Sky.Drop = nullptr;
+                Sky.CatchFloor = nullptr;
+                Sky.DropStill = 0;
+                Sky.DropOpenTick = 0;
+            };
+
+        // opened a moment ago: pick up what came out
+        if (Sky.DropOpenTick)
+        {
+            if (GStormTick - Sky.DropOpenTick < 45)
+                return 1;
+
+            static auto PickupClass = FindClass("FortPickupAthena");
+            TArray<AActor*> All;
+            if (PickupClass)
+                UGameplayStatics::GetAllActorsOfClass(World, PickupClass, &All);
+
+            int Found = 0;
+            for (int i = 0; i < All.Num(); i++)
+            {
+                if (!All[i] || !ActorIsLive((const UObject*)All[i]))
+                    continue;
+
+                const FVector L = All[i]->K2_GetActorLocation();
+                if (fabs(L.X - Sky.X) > 500.0 || fabs(L.Y - Sky.Y) > 500.0 || fabs(L.Z - Sky.TopZ) > 500.0)
+                    continue;
+
+                Found++;
+                BotTakeFloorGun(All[i], Controller, PS);
+            }
+            All.Free();
+
+            // the game spawned nothing for the bot's interaction: hand it chest loot instead
+            if (!Found && Sky.Drop && ActorIsLive((const UObject*)Sky.Drop))
+            {
+                BotOpenChest(Sky.Drop, Controller, PS);
+                Sky.Drop->K2_DestroyActor();
+            }
+
+            if (auto Inventory = Controller->WorldInventory)
+            {
+                std::vector<const UFortItemDefinition*> Guns;
+                auto& Entries = Inventory->Inventory.ReplicatedEntries;
+                for (int e = 0; e < Entries.Num(); e++)
+                {
+                    auto Def = Entries.Get(e, FFortItemEntry::Size()).ItemDefinition;
+                    if (BotGunKindOf(Def) != BotGun_None)
+                        Guns.push_back(Def);
+                }
+
+                for (auto Def : Guns)
+                    GiveBotSpareRounds(Inventory, Def);
+            }
+
+            Forget();
+            return 0;
+        }
+
+        if (Sky.Drop && !ActorIsLive((const UObject*)Sky.Drop))
+            Forget();
+
+        if (!Sky.Drop)
+        {
+            if (GStormTick % 30 != 0)
+                return 0;
+
+            TArray<AActor*> All;
+            UGameplayStatics::GetAllActorsOfClass(World, DropClass, &All);
+
+            double Best = kDropReach * kDropReach;
+            for (int i = 0; i < All.Num(); i++)
+            {
+                if (!All[i] || Claimed.count((void*)All[i]))
+                    continue;
+
+                const FVector L = All[i]->K2_GetActorLocation();
+                const double Dx = L.X - Sky.X, Dy = L.Y - Sky.Y;
+
+                // it has to still be above the builds, and inside the circle
+                if (L.Z < Sky.TopZ + 200.0 || Dx * Dx + Dy * Dy >= Best)
+                    continue;
+
+                if (bCircleKnown && sqrt((L.X - Circle.X) * (L.X - Circle.X) + (L.Y - Circle.Y) * (L.Y - Circle.Y)) > Radius)
+                    continue;
+
+                Best = Dx * Dx + Dy * Dy;
+                Sky.Drop = All[i];
+            }
+            All.Free();
+
+            if (!Sky.Drop)
+                return 0;
+
+            Claimed.insert((void*)Sky.Drop);
+            Sky.DropLastZ = Sky.Drop->K2_GetActorLocation().Z;
+            LogLine("[ROLE] '%s' is bridging over to catch a supply drop.", SafeNameOf(PS).c_str());
+        }
+
+        const FVector L = Sky.Drop->K2_GetActorLocation();
+
+        if (L.Z < Sky.TopZ - 200.0)   // missed it
+        {
+            Forget();
+            return 0;
+        }
+
+        const double Tx = SnapTile(L.X - 256.0) + 256.0, Ty = SnapTile(L.Y - 256.0) + 256.0;
+        const int Gx = (int)round((Tx - Sky.X) / 512.0), Gy = (int)round((Ty - Sky.Y) / 512.0);
+        const int Tiles = abs(Gx) + abs(Gy);
+
+        Sky.DropStill = fabs(L.Z - Sky.DropLastZ) < 1.0 ? Sky.DropStill + 1 : 0;
+        Sky.DropLastZ = L.Z;
+        const bool bLanded = Sky.DropStill >= 15 && L.Z < Sky.TopZ + 300.0;
+
+        // walk one tile (laying a floor first if there isn't one there)
+        auto Step = [&](bool bBuild)
+            {
+                for (auto& Wall : Sky.Cover)
+                    RemovePiece(Wall);
+
+                if (abs(Gx) >= abs(Gy)) Sky.Dir = Gx > 0 ? 0 : 2;
+                else Sky.Dir = Gy > 0 ? 1 : 3;
+
+                Sky.X += Sky.Dir == 0 ? 512.0 : (Sky.Dir == 2 ? -512.0 : 0.0);
+                Sky.Y += Sky.Dir == 1 ? 512.0 : (Sky.Dir == 3 ? -512.0 : 0.0);
+
+                if (bBuild)
+                {
+                    Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Floor, FVector(Sky.X, Sky.Y, Sky.TopZ), 0.0, Controller, PS);
+                    if (Sky.Last)
+                        Sky.Pieces.push_back({ Sky.Last, 0.f });
+                }
+
+                Sky.Stage = 4;
+            };
+
+        if (Tiles > 1)
+        {
+            Step(true);
+            return 2;
+        }
+
+        // next to it: lay the floor that catches it, without standing underneath
+        if (Tiles == 1 && !Sky.CatchFloor)
+        {
+            Sky.CatchFloor = (AActor*)SpawnPieceRaw(GBuildSets[0].Floor, FVector(Tx, Ty, Sky.TopZ), 0.0, Controller, PS);
+            if (Sky.CatchFloor)
+                Sky.Pieces.push_back({ Sky.CatchFloor, 0.f });
+        }
+
+        if (!bLanded)
+            return 1;
+
+        if (Tiles == 1)
+        {
+            Step(false);
+            return 2;
+        }
+
+        BotInteractWith(Controller, Sky.Drop);
+        Sky.DropOpenTick = GStormTick;
+        return 1;
+    }
+
+    // Stairs to the sky, step down, shoot out the last stair, floor it, then bridge to the circle and fight from up there.
+    // Returns true while the bot is busy building or walking (no aiming or shooting then).
+    static bool TickBotSkybase(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PS, AFortPlayerPawnAthena* Pawn,
+        AFortPlayerPawnAthena* Target, const FVector& MyLoc, bool bStorm, bool bCircleKnown, const FVector& Circle, double Radius)
+    {
+        const int Roll = (int)(BotPersonalSeed((void*)Pawn) % 100);
+        if (Roll < kCamperPercent || Roll >= kCamperPercent + kSkybaserPercent)
+            return false;
+
+        static const double DX[4] = { 1.0, 0.0, -1.0, 0.0 };
+        static const double DY[4] = { 0.0, 1.0, 0.0, -1.0 };
+
+        auto DirTo = [](double Dx, double Dy)
+            {
+                if (fabs(Dx) >= fabs(Dy)) return Dx >= 0.0 ? 0 : 2;
+                return Dy >= 0.0 ? 1 : 3;
+            };
+
+        const double Half = BotHalfHeight(Pawn);
+        FBotSkybase& Sky = BotSkybases[(void*)Pawn];
+
+        if (Sky.bOver)
+            return false;
+
+        auto BodyIt = BotBodies.find((void*)Pawn);
+        if (BodyIt == BotBodies.end())
+            return false;
+
+        FBotBody& Body = BodyIt->second;
+
+        if (!Sky.bActive)
+        {
+            if (FConfiguration::BotDifficulty < 2 || bStorm || !BotHasAnyGun(Controller) || BotBreakActive(Pawn) || BotIsHealing(Pawn))
+                return false;
+
+            if (!Pawn->HasCharacterMovement() || !Pawn->CharacterMovement || Pawn->CharacterMovement->MovementMode != 1)
+                return false;
+
+            auto Fight = BotBuildFights.find((void*)Pawn);
+            if (Fight != BotBuildFights.end() && Fight->second.bActive)
+                return false;
+
+            if (Target)
+            {
+                const FVector T = Target->K2_GetActorLocation();
+                const double Dx = T.X - MyLoc.X, Dy = T.Y - MyLoc.Y;
+                if (Dx * Dx + Dy * Dy < 3000.0 * 3000.0)
+                    return false;   // too close to start building a base
+            }
+
+            ResolveBuildSets();
+            if (!GBuildSets[0].Stair || !GBuildSets[0].Floor || !GBuildSets[0].Wall)
+                return false;
+
+            EnsureRoleGun(Controller, PS, BotGun_Sniper,
+                L"/Game/Athena/Items/Weapons/WID_Sniper_BoltAction_Scope_Athena_R_Ore_T03.WID_Sniper_BoltAction_Scope_Athena_R_Ore_T03");
+
+            if (auto Inventory = Controller->WorldInventory)
+                for (int d = 0; d < 2; d++)
+                {
+                    auto Def = FindJumpPad(d == 1);
+                    if (Def && !InventoryHolds(Inventory, Def))
+                        Inventory->GiveItem(Def, 1, 0);
+                }
+
+            Sky.bActive = true;
+            Sky.Dir = bCircleKnown ? DirTo(Circle.X - MyLoc.X, Circle.Y - MyLoc.Y) : rand() % 4;
+            Sky.X = SnapTile(MyLoc.X - 256.0) + 256.0;
+            Sky.Y = SnapTile(MyLoc.Y - 256.0) + 256.0;
+            Sky.BaseZ = MyLoc.Z - Half;
+            LogLine("[ROLE] '%s' is building a skybase.", SafeNameOf(PS).c_str());
+        }
+
+        const bool bFell = Sky.Stage >= 4 && MyLoc.Z - Half < Sky.TopZ - 250.0;
+
+        if (Sky.Escape != 0 || bFell || (GStormTick % 3 == 0 && SkybaseIsUnderAttack(Sky)))
+        {
+            Body.bHasGoal = false;
+            Body.ProgressTick = -1;
+            Body.StuckTick = -1;
+            TickBotPadEscape(Controller, PS, Pawn, Target, MyLoc, Sky);
+            return true;
+        }
+
+        Body.bHasGoal = false;
+        Body.ProgressTick = -1;
+        Body.StuckTick = -1;
+
+        // the piece being walked on, described the way ClimbStairs wants it
+        FBotBuildFight Path{};
+        SetBuildDir(Path, Sky.Dir);
+        Path.StairCX = Sky.X;
+        Path.StairCY = Sky.Y;
+        Path.BaseZ = Sky.BaseZ;
+
+        switch (Sky.Stage)
+        {
+        case 0:   // one continuous staircase
+        {
+            // Level counts the stairs placed so far; the newest one is Level - 1
+            bool bArrived = Sky.Level == 0;
+
+            if (!bArrived)
+            {
+                Path.Level = Sky.Level - 1;
+                bArrived = ClimbStairs(Pawn, Body, Path, MyLoc, Half);
+            }
+
+            if (!bArrived)
+                return true;
+
+            if (Sky.Level >= kSkybaseLevels)
+            {
+                Sky.Stage = 1;
+                Sky.X -= DX[Sky.Dir] * 512.0;   // back down to the stair below the top one
+                Sky.Y -= DY[Sky.Dir] * 512.0;
+                return true;
+            }
+
+            Sky.X += DX[Sky.Dir] * 512.0;
+            Sky.Y += DY[Sky.Dir] * 512.0;
+            const double Z = Sky.BaseZ + (double)Sky.Level * 384.0;
+            Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Stair, FVector(Sky.X, Sky.Y, Z),
+                (double)Sky.Dir * 90.0 + GStairYawOffset, Controller, PS);
+            CalibrateStair(Pawn, Sky.X, Sky.Y, Z, Sky.Dir);
+            if (Sky.Last)
+                Sky.Pieces.push_back({ Sky.Last, 0.f });
+            Sky.Level++;
+            return true;
+        }
+
+        case 1:   // step down to the middle of the stair below, where it can't fall
+            Path.Level = kSkybaseLevels - 2;
+            if (ClimbStairs(Pawn, Body, Path, MyLoc, Half, 0.0))
+            {
+                Sky.Stage = 2;
+                Sky.StageTick = GStormTick;
+            }
+            return true;
+
+        case 2:   // shoot out the top stair
+        {
+            const double Tx = Sky.X + DX[Sky.Dir] * 512.0, Ty = Sky.Y + DY[Sky.Dir] * 512.0;
+            const double Tz = Sky.BaseZ + (double)(kSkybaseLevels - 1) * 384.0 + 192.0;
+            const double Flat = sqrt((Tx - MyLoc.X) * (Tx - MyLoc.X) + (Ty - MyLoc.Y) * (Ty - MyLoc.Y));
+
+            FRotator Aim{};
+            Aim.Yaw = atan2(Ty - MyLoc.Y, Tx - MyLoc.X) * 180.0 / 3.14159265358979323846;
+            Aim.Pitch = atan2(Tz - (MyLoc.Z + 60.0), Flat) * 180.0 / 3.14159265358979323846;
+            Aim.Roll = 0.0;
+            ((::AAIController*)Controller)->SetControlRotation(Aim);
+
+            const int Waited = GStormTick - Sky.StageTick;
+            if (Waited == 10 && BotHoldingGun(Pawn))
+                BotTrigger(Pawn, true);
+
+            if (Waited >= 25)
+            {
+                BotTrigger(Pawn, false);
+                if (!Sky.Pieces.empty())
+                    Sky.Pieces.pop_back();   // its own shot is not an attack
+                RemovePiece(Sky.Last);
+                Sky.Stage = 3;
+            }
+            return true;
+        }
+
+        case 3:   // floor where the top stair was, level with the top of the stair it stands on
+            Sky.TopZ = Sky.BaseZ + (double)(kSkybaseLevels - 1) * 384.0;
+            Sky.X += DX[Sky.Dir] * 512.0;
+            Sky.Y += DY[Sky.Dir] * 512.0;
+            Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Floor, FVector(Sky.X, Sky.Y, Sky.TopZ), 0.0, Controller, PS);
+            if (Sky.Last)
+                Sky.Pieces.push_back({ Sky.Last, 0.f });
+            Sky.Stage = 4;
+            return true;
+
+        case 4:   // walk onto the new floor
+            Path.bOnFloor = true;
+            Path.Level = 0;
+            Path.BaseZ = Sky.TopZ;
+            if (ClimbStairs(Pawn, Body, Path, MyLoc, Half))
+                Sky.Stage = 5;
+            return true;
+
+        default:
+            break;
+        }
+
+        // ---- up there ----
+        SetBotVelocity(Pawn, 0.0, 0.0, 0.0);
+
+        auto Hurt = BotLastDamager.find((void*)Controller);
+        const bool bHit = Hurt != BotLastDamager.end() && (GStormTick - Hurt->second.second) < 15;
+
+        // getting into the circle and not getting shot both come before loot
+        if (!bStorm && !bHit)
+        {
+            const int Catch = TickBotDropCatch(Controller, PS, Sky, bCircleKnown, Circle, Radius);
+
+            if (Catch == 2)
+                return true;
+
+            if (Catch == 1)
+                return false;   // wait by it, still able to shoot
+        }
+
+        const double Cx = Circle.X - Sky.X, Cy = Circle.Y - Sky.Y;
+        const bool bNeedsToMove = bCircleKnown && Sky.Bridges < 80 &&
+            (bStorm || sqrt(Cx * Cx + Cy * Cy) > Radius * 0.75) && sqrt(Cx * Cx + Cy * Cy) > 512.0;
+
+        if (bNeedsToMove)   // bridge one floor towards the circle
+        {
+            for (auto& Wall : Sky.Cover)
+                RemovePiece(Wall);
+
+            Sky.Dir = DirTo(Cx, Cy);
+            Sky.X += DX[Sky.Dir] * 512.0;
+            Sky.Y += DY[Sky.Dir] * 512.0;
+            Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Floor, FVector(Sky.X, Sky.Y, Sky.TopZ), 0.0, Controller, PS);
+            if (Sky.Last)
+                Sky.Pieces.push_back({ Sky.Last, 0.f });
+            Sky.Bridges++;
+            Sky.Stage = 4;
+            return true;
+        }
+
+        if (bHit && GStormTick - Sky.CoverTick > 90)   // under fire: wall up on all sides
+        {
+            for (int d = 0; d < 4; d++)
+            {
+                RemovePiece(Sky.Cover[d]);
+                Sky.Cover[d] = (AActor*)SpawnPieceRaw(GBuildSets[0].Wall,
+                    FVector(Sky.X + DX[d] * 256.0, Sky.Y + DY[d] * 256.0, Sky.TopZ), (double)d * 90.0, Controller, PS);
+            }
+            Sky.CoverTick = GStormTick;
+        }
+        else if (Target && GStormTick - Sky.CoverTick > 60)   // open the side facing the enemy and shoot
+        {
+            const FVector T = Target->K2_GetActorLocation();
+            RemovePiece(Sky.Cover[DirTo(T.X - Sky.X, T.Y - Sky.Y)]);
+        }
+
+        TickBotHealing(Controller, PS, Pawn);
+        return false;
     }
 
     static void TickMovement(UWorld* World, AFortGameStateAthena* GameState, AFortGameMode* GameMode)
@@ -18053,9 +19068,16 @@ namespace BotAI
             const FStormPlan StormPlan = PlanStormRotation(GameMode, Pawn, MyLoc, bOutsideSafeZone,
                 (float)UGameplayStatics::GetTimeSeconds(World));
 
+            if (TickBotDance(Controller, Pawn, bOutsideSafeZone) || TickBotGoDown(Pawn))
+                continue;
+
+            auto SkyIt = BotSkybases.find((void*)Pawn);
+            const bool bOnSkybase = SkyIt != BotSkybases.end() && SkyIt->second.bActive;
+            const bool bRotate = StormPlan.bRotate && !bOnSkybase;   // a skybaser bridges over instead of walking
+
             auto combatIt = BotCombatTarget.find(Pawn);
             AFortPlayerPawnAthena* Target = (combatIt != BotCombatTarget.end()) ? combatIt->second : nullptr;
-            if (StormPlan.bRotate && Target)
+            if (bRotate && Target)
             {
                 Target = nullptr;
                 BotCombatTarget[Pawn] = nullptr;
@@ -18089,7 +19111,7 @@ namespace BotAI
                         SafeNameOf(PlayerState).c_str(), (int)bCombatOpen, (int)bBusDeparted,
                         GameState->HasGamePhase() ? (int)GameState->GamePhase : -1,
                         (int)BotHasAnyGun(Controller), (int)BotHoldingGun(Pawn), HeldName.c_str(),
-                        Target ? BotPawnName(Target).c_str() : "none", (int)StormPlan.bRotate,
+                        Target ? BotPawnName(Target).c_str() : "none", (int)bRotate,
                         (LootIt != BotLoot.end() && LootIt->second.Chest) ? 1 : 0);
                 }
             }
@@ -18100,7 +19122,7 @@ namespace BotAI
 
             if (!bCombatOpen)
             {
-                if (BotHasLanded((void*)Pawn) && !StormPlan.bRotate)
+                if (BotHasLanded((void*)Pawn) && !bRotate)
                 {
                     if (!TickBotLooting(World, Controller, PlayerState, Pawn, AIController, MyLoc))
                         RoamWhileWaiting(Pawn, AIController, MyLoc);
@@ -18186,7 +19208,11 @@ namespace BotAI
                 auto SeenIt = BotTargetSeenTick.find((void*)Pawn);
                 const bool bGraceOver = (SeenIt == BotTargetSeenTick.end()) || ((reportCounter_forDir - SeenIt->second) > 15);
 
-                if (!bSeesNow && !bShotByTarget && bGraceOver)
+                // the bot's own walls block its view during a build fight: don't forget the enemy because of that
+                auto Building = BotBuildFights.find((void*)Pawn);
+                const bool bMidBuild = Building != BotBuildFights.end() && Building->second.bActive;
+
+                if (!bSeesNow && !bShotByTarget && !bMidBuild && bGraceOver)
                 {
                     BotLockedOnName.erase(Pawn);
                     Target = nullptr;
@@ -18202,7 +19228,7 @@ namespace BotAI
                 }
             }
 
-            if (!Target && !StormPlan.bRotate && BotHasAnyGun(Controller))
+            if (!Target && !bRotate && BotHasAnyGun(Controller))
             {
                 AFortPlayerPawnAthena* Best = nullptr;
 
@@ -18244,6 +19270,9 @@ namespace BotAI
                         : kBotOnBotMaxRange;
                     if (bIsHuman && (MaxRange <= 0.0 || MaxRange > HuntRange))
                         MaxRange = HuntRange;
+
+                    if (BotHeldKind(Pawn) == BotGun_Sniper && MaxRange < kSniperFightRange)
+                        MaxRange = kSniperFightRange;
 
                     if (Distance > MaxRange || Distance > kBotSightRange)
                         continue;
@@ -18312,6 +19341,26 @@ namespace BotAI
                 }
             }
 
+            if (bCombatOpen && !bRotate && TickBotCamp(World, Controller, PlayerState, Pawn, Target, MyLoc, bOutsideSafeZone))
+            {
+                auto Fire = BotFire.find(Pawn);
+                if (Fire != BotFire.end())
+                {
+                    BotTrigger(Pawn, false);
+                    BotFire.erase(Fire);
+                }
+
+                BotCombatTarget[Pawn] = nullptr;
+                BotStopAiming(AIController);
+                BotIntendedAim.erase((void*)Pawn);
+                BotShotAim.erase((void*)Pawn);
+                continue;
+            }
+
+            if (bCombatOpen && TickBotSkybase(Controller, PlayerState, Pawn, Target, MyLoc, StormPlan.bRotate || bOutsideSafeZone,
+                StormPlan.bKnown, StormPlan.Centre, (double)StormPlan.Radius))
+                continue;
+
             bool bInCombat = false;
             bool bLongRangeAggro = false;
 
@@ -18324,9 +19373,13 @@ namespace BotAI
                             EngageRange = (FConfiguration::BotShootRealPlayerRange > 0.f)
                             ? (double)FConfiguration::BotShootRealPlayerRange : 5000.0;
             }
-            const double PreferredRange = 600.0;   // it closes in to 6 m before it stops walking
+            // how close this bot wants to be depends on the gun in its hands
+            const int HeldKind = BotHeldKind(Pawn);
+            const double PreferredRange = HeldKind == BotGun_Shotgun ? 500.0 : HeldKind == BotGun_Smg ? 1000.0 :
+                HeldKind == BotGun_Pistol ? 1500.0 : HeldKind == BotGun_Sniper ? 6000.0 :
+                (HeldKind == BotGun_Rifle || HeldKind == BotGun_Launcher) ? 2500.0 : 600.0;
 
-            const bool bMayFight = FConfiguration::bBotCombatEnabled && bCombatOpen && !StormPlan.bRotate;
+            const bool bMayFight = FConfiguration::bBotCombatEnabled && bCombatOpen && !bRotate;
 
             bool bTargetIsHuman = false;
             if (Target)
@@ -18343,7 +19396,7 @@ namespace BotAI
                 const double hx = TgtLoc.X - MyLoc.X;
                 const double hy = TgtLoc.Y - MyLoc.Y;
                 const double Dist = sqrt(hx * hx + hy * hy);
-                bHumanTooFar = Dist > (double)FConfiguration::BotShootRealPlayerRange;
+                bHumanTooFar = Dist > (BotHeldKind(Pawn) == BotGun_Sniper ? kSniperFightRange : (double)FConfiguration::BotShootRealPlayerRange);
 
                 if (bHumanTooFar)
                 {
@@ -18671,7 +19724,7 @@ namespace BotAI
 
                     const bool bBuilding = TickBotBuildFight(Controller, PlayerState, Pawn, Target, MyLoc, Flat, bTargetVisible);
 
-                    if (bBuilding)
+                    if (bBuilding || bOnSkybase)
                     {
                         BotStoppedForFight.erase((void*)Pawn);   // movement is being handled by the build fight
                     }
@@ -18680,6 +19733,15 @@ namespace BotAI
                         BotStoppedForFight.erase((void*)Pawn);
 
                         FVector Goal = TLoc;
+
+                        // shotgun / SMG: close in on a zig-zag so it is harder to hit
+                        if (FConfiguration::BotDifficulty >= 2 && bTargetVisible && Flat > 1200.0 && (HeldKind == BotGun_Shotgun || HeldKind == BotGun_Smg))
+                        {
+                            const double Weave = ((reportCounter_forDir / 45 + (int)(BotPersonalSeed((void*)Pawn) % 2)) % 2) ? 1.0 : -1.0;
+                            const double Wide = Flat * 0.35 < 700.0 ? Flat * 0.35 : 700.0;
+                            Goal.X += -tdy / Flat * Wide * Weave;
+                            Goal.Y += tdx / Flat * Wide * Weave;
+                        }
 
                         if (!bTargetVisible)
                         {
@@ -18750,6 +19812,34 @@ namespace BotAI
                             ChaseCheckTick[Pawn] = reportCounter_forDir;
                         }
                     }
+                    else if (Flat > 1.0 && ((HeldKind == BotGun_Sniper && Flat < 2500.0) ||
+                        (FConfiguration::BotDifficulty >= 2 && (HeldKind == BotGun_Rifle || HeldKind == BotGun_Pistol) && Flat > 600.0)))
+                    {
+                        // sniper caught close: back off. Rifle / pistol at its range: strafe.
+                        BotStoppedForFight.erase((void*)Pawn);
+
+                        auto Moved = BotCombatTick.find(Pawn);
+                        if (Moved == BotCombatTick.end() || (reportCounter_forDir - Moved->second) > 40)
+                        {
+                            BotCombatTick[Pawn] = reportCounter_forDir;
+
+                            FVector Goal = MyLoc;
+
+                            if (HeldKind == BotGun_Sniper)
+                            {
+                                Goal.X -= tdx / Flat * 1200.0;
+                                Goal.Y -= tdy / Flat * 1200.0;
+                            }
+                            else
+                            {
+                                const double Way = (rand() % 2) ? 1.0 : -1.0;
+                                Goal.X += -tdy / Flat * 450.0 * Way;
+                                Goal.Y += tdx / Flat * 450.0 * Way;
+                            }
+
+                            BotMoveTo(AIController, Pawn, Goal, 100.f);
+                        }
+                    }
                     else if (!GStopFaulted && BotStoppedForFight.insert((void*)Pawn).second)
                     {
 
@@ -18779,7 +19869,8 @@ namespace BotAI
                     }
                     else if (Fire.ReactionTicksLeft < 0)
                     {
-                        Fire.ReactionTicksLeft = 3 + (rand() % 8);
+                        static const int FireDelay[6] = { 30, 16, 3, 2, 1, 0 };
+                        Fire.ReactionTicksLeft = FireDelay[FConfiguration::BotDifficulty] + (rand() % (FConfiguration::BotDifficulty >= 4 ? 2 : 8));
                     }
 
                     if (BotIsReloading(Pawn))
@@ -18815,7 +19906,8 @@ namespace BotAI
                             BotTrigger(Pawn, false);
                             BotTriggerUpTick[(void*)Pawn] = reportCounter_forDir;
                             Fire.bFiring = false;
-                            Fire.CooldownTicksLeft = 4 + (rand() % 10);
+                            static const int Pause[6] = { 40, 20, 4, 3, 1, 0 };
+                            Fire.CooldownTicksLeft = Pause[FConfiguration::BotDifficulty] + (rand() % (FConfiguration::BotDifficulty >= 4 ? 4 : 10));
                         }
                     }
                     else if (Fire.CooldownTicksLeft > 0)
@@ -18918,7 +20010,7 @@ namespace BotAI
                 BotLastSeenSpot.erase((void*)Pawn);
             }
 
-            if (StormPlan.bRotate)
+            if (bRotate)
             {
                 if (bOutsideSafeZone)
                     GZoneBotsInStorm++;
@@ -19045,7 +20137,7 @@ namespace BotAI
                 continue;
             }
 
-            if (bInCombat)
+            if (bInCombat || bOnSkybase)
                 continue;
 
             if (BotHasLanded((void*)Pawn) && TickBotHealing(Controller, PlayerState, Pawn))

@@ -15060,7 +15060,7 @@ namespace BotAI
             {
                 auto FireNow = BotFire.find(Pawn);
                 const bool bShootingNow = FireNow != BotFire.end() && FireNow->second.bFiring;
-                MakeBotSprint(Pawn, Body.bHasGoal && !bShootingNow && BotGaitWantsRun(Pawn), GStormTick);
+                MakeBotSprint(Pawn, true, GStormTick);
             }
 
 
@@ -15433,37 +15433,16 @@ namespace BotAI
 
     static std::map<void*, FBotGait> BotGaits;
 
-    static float BotGaitSpeed(AFortPlayerPawnAthena* Pawn, bool bMustRun, float Now)
+    static float BotGaitSpeed(AFortPlayerPawnAthena*, bool, float)
     {
-        const float RunSpeed = 550.f;    // what the real player's sprint reads
-        const float WalkSpeed = 410.f;   // what the real player's normal run reads
-
-        FBotGait& Gait = BotGaits[(void*)Pawn];
-
-        if (Now >= Gait.SwitchAt)
-        {
-            Gait.bRun = (rand() % 100) < 65;                       // tune: 65 = percent of the time spent running
-            Gait.SwitchAt = Now + 3.f + (float)(rand() % 700) / 100.f;   // switch every 3-10 seconds
-        }
-        return (bMustRun || Gait.bRun) ? RunSpeed : WalkSpeed;
-    }
-    static bool BotGaitWantsRun(AFortPlayerPawnAthena* Pawn)
-    {
-        if (Pawn && Pawn->HasbIsInsideSafeZone() && !Pawn->bIsInsideSafeZone)
-            return true;   // in the storm: never walk
-
-        auto Combat = BotCombatTarget.find(Pawn);
-        if (Combat != BotCombatTarget.end() && Combat->second)
-            return true;   // fighting: always run
-
-        auto It = BotGaits.find((void*)Pawn);
-        return It == BotGaits.end() || It->second.bRun;
+        return 550.f;   // what the real player's sprint reads
     }
 
-    // A bot can never notice or hold a target further away than this (units: 8000 = 80 m).
-    static constexpr double kBotSightRange = 8000.0;
+    static bool BotGaitWantsRun(AFortPlayerPawnAthena*)
+    {
+        return true;    // bots always sprint
+    }
 
-    // True if this target is the player/bot that shot this bot recently.
     static bool BotWasShotBy(void* ControllerKey, AFortPlayerPawnAthena* Target)
     {
         if (!Target || !Target->Controller)
@@ -19144,6 +19123,145 @@ namespace BotAI
         return false;
     }
 
+    // ---- Bot memory: who they last noticed, where, and shooting out cover ----
+    struct FBotMemory
+    {
+        void* Target = nullptr;
+        FVector Spot{};
+        int Tick = 0;
+        int HoldTicks = 0;     // > 0 holding the trigger at cover, < 0 pausing
+        bool bHolding = false;
+    };
+
+    static std::map<void*, FBotMemory> BotMemories;
+
+    static int BotMemoryTicks()      // about 30 ticks a second
+    {
+        static const int Ticks[6] = { 0, 90, 240, 450, 750, 1200 };
+        return Ticks[FConfiguration::BotDifficulty];
+    }
+
+    static double BotHearRange()     // how close someone building is noticed without being seen
+    {
+        static const double Range[6] = { 0.0, 0.0, 1500.0, 2500.0, 3500.0, 4500.0 };
+        return Range[FConfiguration::BotDifficulty];
+    }
+
+    static void BotRemember(void* Pawn, void* Target, const FVector& Spot, int Tick)
+    {
+        FBotMemory& M = BotMemories[Pawn];
+        M.Target = Target;
+        M.Spot = Spot;
+        M.Tick = Tick;
+    }
+
+    static bool BotRemembers(void* Pawn, void* Target, int Tick)
+    {
+        auto It = BotMemories.find(Pawn);
+        return It != BotMemories.end() && Target && It->second.Target == Target && (Tick - It->second.Tick) <= BotMemoryTicks();
+    }
+
+    // The enemy-built piece standing between a bot's eyes and a spot, or null.
+    static AActor* BotCoverBetween(AFortPlayerPawnAthena* Pawn, const FVector& MyLoc, const FVector& Spot, AFortPlayerStateAthena* PS)
+    {
+        FVector Eyes = MyLoc;
+        Eyes.Z += 60.0;
+        FVector Chest = Spot;
+        Chest.Z += 30.0;
+
+        const FBotHit Hit = BotTrace((AActor*)Pawn, Eyes, Chest, 0);
+        if (!Hit.bHit || !Hit.Actor)
+            return nullptr;
+
+        auto Building = Hit.Actor->Cast<ABuildingSMActor>();
+        if (!Building || !Building->HasbPlayerPlaced() || !Building->bPlayerPlaced)
+            return nullptr;
+
+        if (Building->HasTeamIndex() && Building->TeamIndex == PS->TeamIndex)
+            return nullptr;
+
+        return Hit.Actor;
+    }
+
+    // Returns true while the bot is busy shooting out the build its target is hiding behind.
+    static bool TickBotShootCover(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PS, AFortPlayerPawnAthena* Pawn,
+        AFortPlayerPawnAthena* Target, const FVector& MyLoc, bool bWanted, int Tick)
+    {
+        FBotMemory& M = BotMemories[(void*)Pawn];
+        AActor* Cover = nullptr;
+        FVector Spot = M.Spot;
+
+        if (bWanted && BotHoldingGun(Pawn) && !BotIsReloading(Pawn) && BotRemembers((void*)Pawn, (void*)Target, Tick))
+        {
+            // Someone building close by can be heard, so keep tracking them.
+            const FVector Now = Target->K2_GetActorLocation();
+            const double Dx = Now.X - MyLoc.X, Dy = Now.Y - MyLoc.Y, Dz = Now.Z - MyLoc.Z;
+            const bool bHeard = sqrt(Dx * Dx + Dy * Dy + Dz * Dz) <= BotHearRange();
+            if (bHeard)
+                Spot = Now;
+
+            Cover = BotCoverBetween(Pawn, MyLoc, Spot, PS);
+            if (Cover && bHeard)
+                BotRemember((void*)Pawn, (void*)Target, Spot, Tick);
+        }
+
+        if (!Cover)
+        {
+            if (M.bHolding)
+            {
+                BotTrigger(Pawn, false);
+                BotFire[Pawn].bFiring = false;
+                M.bHolding = false;
+            }
+            M.HoldTicks = 0;
+            return false;
+        }
+
+        const double Dx = Spot.X - MyLoc.X, Dy = Spot.Y - MyLoc.Y, Dz = (Spot.Z + 30.0) - (MyLoc.Z + 60.0);
+        const double Flat = sqrt(Dx * Dx + Dy * Dy);
+        const double Yaw = atan2(Dy, Dx) * (180.0 / 3.14159265358979323846);
+        const double Pitch = atan2(Dz, Flat > 1.0 ? Flat : 1.0) * (180.0 / 3.14159265358979323846);
+
+        auto AIController = (::AAIController*)Controller;
+        FRotator Aim{};
+        Aim.Pitch = Pitch;
+        Aim.Yaw = Yaw;
+        AIController->SetControlRotation(Aim);
+        if (IsPlayerControllerBot((AActor*)Controller))
+            KeepBotCameraOnItsEyes(Controller, Pawn, Aim);
+        FRotator Face{};
+        Face.Yaw = Yaw;
+        Pawn->K2_SetActorRotation(Face, false);
+        BotAimAt(AIController, nullptr, MyLoc, Yaw, Pitch, sqrt(Flat * Flat + Dz * Dz));
+
+        if (M.HoldTicks == 0)
+        {
+            BotTrigger(Pawn, true);
+            BotFire[Pawn].bFiring = true;
+            M.bHolding = true;
+            M.HoldTicks = 20;
+        }
+
+        if (M.HoldTicks > 0)
+        {
+            static const float Damage[6] = { 0.f, 10.f, 18.f, 26.f, 36.f, 50.f };
+            if (M.HoldTicks % 6 == 0)
+                BotDamageBuilding(Cover, Damage[FConfiguration::BotDifficulty], Controller, Pawn);
+
+            if (--M.HoldTicks == 0)
+            {
+                BotTrigger(Pawn, false);
+                BotFire[Pawn].bFiring = false;
+                M.bHolding = false;
+                M.HoldTicks = -(2 + (5 - FConfiguration::BotDifficulty) * 4);
+            }
+        }
+        else
+            M.HoldTicks++;
+
+        return true;
+    }
+
     static void TickMovement(UWorld* World, AFortGameStateAthena* GameState, AFortGameMode* GameMode)
     {
         int nativeBrainCount = 0;
@@ -19256,7 +19374,7 @@ namespace BotAI
                 const bool bInAir = GlidingBots.find((void*)Pawn) != GlidingBots.end();
 
                 if (!bInAir)
-                    MakeBotSprint(Pawn, !bShooting && BotGaitWantsRun(Pawn), reportCounter_forDir);
+                    MakeBotSprint(Pawn, true, reportCounter_forDir);
             }
             SilenceNativeSenses(AIController);
 
@@ -19450,7 +19568,8 @@ namespace BotAI
                 auto Building = BotBuildFights.find((void*)Pawn);
                 const bool bMidBuild = Building != BotBuildFights.end() && Building->second.bActive;
 
-                if (!bSeesNow && !bShotByTarget && !bMidBuild && bGraceOver)
+                if (!bSeesNow && !bShotByTarget && !bMidBuild && bGraceOver &&
+                    !BotRemembers((void*)Pawn, (void*)Target, reportCounter_forDir))
                 {
                     BotLockedOnName.erase(Pawn);
                     Target = nullptr;
@@ -19515,13 +19634,18 @@ namespace BotAI
                     if (Distance > MaxRange || Distance > kBotSightRange)
                         continue;
 
-                    if (!BotCanSee(AIController, Pawn, MyLoc, OtherPawn, (AActor*)OtherPawn, reportCounter_forDir, bIsHuman))
-                        continue;
+                    bool bHidden = !BotCanSee(AIController, Pawn, MyLoc, OtherPawn, (AActor*)OtherPawn, reportCounter_forDir, bIsHuman) ||
+                        BotGroundInTheWay(Pawn, MyLoc, OtherPawn, OLoc);
+                    if (bHidden && !BotRemembers((void*)Pawn, (void*)OtherPawn, reportCounter_forDir))
+                    {
+                        if (Distance > BotHearRange() || fabs(OLoc.Z - MyLoc.Z) > BotHearRange() ||
+                            !BotCoverBetween(Pawn, MyLoc, OLoc, PlayerState))
+                            continue;
 
-                    if (BotGroundInTheWay(Pawn, MyLoc, OtherPawn, OLoc))
-                        continue;
+                        BotRemember((void*)Pawn, (void*)OtherPawn, OLoc, reportCounter_forDir);
+                    }
 
-                    const double Score = bIsHuman ? (Distance * Preference) : Distance;
+                    const double Score = (bIsHuman ? (Distance * Preference) : Distance) * (bHidden ? 2.0 : 1.0);
 
                     if (bestScore < 0.0 || Score < bestScore)
                     {
@@ -19742,6 +19866,7 @@ namespace BotAI
                     if (bTargetVisible)
                     {
                         BotLastSeenSpot[(void*)Pawn] = TLoc;
+                        BotRemember((void*)Pawn, (void*)Target, TLoc, reportCounter_forDir);
                         BotTargetSeenTick[(void*)Pawn] = reportCounter_forDir;
                     }
 
@@ -19961,6 +20086,14 @@ namespace BotAI
                     }
 
                     const bool bBuilding = TickBotBuildFight(Controller, PlayerState, Pawn, Target, MyLoc, Flat, bTargetVisible);
+
+                    // Hidden behind a build: stand and shoot it out. Called every tick so it can let go of the trigger.
+                    if (TickBotShootCover(Controller, PlayerState, Pawn, Target, MyLoc,
+                        bInShootRange && !bTargetVisible && !bBuilding && !bOnSkybase, reportCounter_forDir))
+                    {
+                        BotStopWalkingGuarded(AIController);
+                        continue;
+                    }
 
                     if (bBuilding || bOnSkybase)
                     {

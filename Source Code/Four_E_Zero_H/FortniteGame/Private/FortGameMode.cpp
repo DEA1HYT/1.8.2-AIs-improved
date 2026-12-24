@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "../Public/LootControl.h"
 #include "../Public/FortGameMode.h"
 #include "../../Engine/Public/AbilitySystemComponent.h"
 #include "../../Engine/Public/CurveTable.h"
@@ -2483,6 +2484,8 @@ void AFortGameMode::FinishWorldInitialization(AFortGameMode* _this, AActor* Worl
         *(bool*)(__int64(&_this->OnPlaylistLootTablesAppliedDelegate) + 0x10) = true;
         _this->OnPlaylistLootTablesAppliedDelegate.Process();
     }
+
+    LootControl::BuildCatalog();
 
     UFortLootPackage::SpawnFloorLootForContainer(FindObject<UClass>(L"/Game/Athena/Environments/Blueprints/Tiered_Athena_FloorLoot_Warmup.Tiered_Athena_FloorLoot_Warmup_C"));
     UFortLootPackage::SpawnFloorLootForContainer(FindObject<UClass>(L"/Game/Athena/Environments/Blueprints/Tiered_Athena_FloorLoot_01.Tiered_Athena_FloorLoot_01_C"));

@@ -109,6 +109,32 @@ struct FConfiguration
     static inline auto BotAimJitterDegrees = 0.35f;    // constant small hand shake
     static inline auto BotAimMovingPenalty = 1.2f;     // extra spread while the bot itself is running
 
+    // 0 Stupid, 1 Bad, 2 Normal, 3 Ok, 4 Pro, 5 Extreme (slider on the server window's "Bots" tab)
+    static inline int BotDifficulty = 2;
+
+    static void ApplyBotDifficulty()
+    {
+        if (BotDifficulty < 0) BotDifficulty = 0;
+        if (BotDifficulty > 5) BotDifficulty = 5;
+        const int D = BotDifficulty;
+
+        static const float Hit[6]     = { 0.15f, 0.40f, 0.65f, 0.75f, 0.88f, 0.98f };
+        static const float Turn[6]    = { 2.0f,  3.5f,  6.0f,  8.0f,  13.0f, 25.0f };
+        static const int   React[6]   = { 45,    28,    14,    10,    5,     0 };
+        static const float Lag[6]     = { 0.10f, 0.18f, 0.30f, 0.40f, 0.60f, 0.90f };
+        static const float Over[6]    = { 0.45f, 0.32f, 0.20f, 0.15f, 0.07f, 0.0f };
+        static const float Jitter[6]  = { 1.2f,  0.7f,  0.35f, 0.25f, 0.12f, 0.02f };
+        static const float Moving[6]  = { 2.5f,  1.8f,  1.2f,  1.0f,  0.6f,  0.2f };
+
+        BotAimHitChance = Hit[D];
+        BotAimTurnSpeed = Turn[D];
+        BotAimReactionTicks = React[D];
+        BotAimTrackingLag = Lag[D];
+        BotAimOvershoot = Over[D];
+        BotAimJitterDegrees = Jitter[D];
+        BotAimMovingPenalty = Moving[D];
+    }
+
     static inline auto BotWallDistance = 1024.f;
 
     static inline auto ElimCreditRange = 25000.f;

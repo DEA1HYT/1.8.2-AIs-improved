@@ -1,5 +1,6 @@
 #pragma once
 #include "../../pch.h"
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
@@ -28,6 +29,17 @@ namespace Admin
     void SpawnChest(void* Controller);
     void SpawnSupplyDrop(void* Controller, float Height);
     void Heal(void* Controller);
+
+    void God(void* Controller, bool bOn);
+    void SetVitals(void* Controller, float Health, float Shield);
+    void Give(void* Controller, std::string Item, int Count);
+    void TeleportTo(void* Controller, void* Destination);
+    void Launch(void* Controller);
+    void Rename(void* Controller, std::string Name);
+
+    // Starts a fresh server with the same settings and closes this one.
+    void Restart();
+    inline std::atomic<bool> bAutoRestart = true;
 
     // Must be called from the game thread.
     void GameThreadTick();

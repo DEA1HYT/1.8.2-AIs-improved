@@ -1727,6 +1727,19 @@ uint8_t AFortGameMode::PickTeam(AFortGameMode* GameMode, uint8_t PreferredTeam, 
 
         static std::map<void*, uint8_t> Picked;
 
+        // bots never take a real player's place on a team
+        auto State = Controller ? (AFortPlayerStateAthena*)Controller->PlayerState : nullptr;
+        if (State && State->HasbIsABot() && State->bIsABot)
+            return CurrentTeam++;
+
+        // the host changed Solo / Duo / Squad: start a fresh team for whoever joins next
+        static int LastTeamSize = 0;
+        if (LastTeamSize != FConfiguration::TeamSize)
+        {
+            LastTeamSize = FConfiguration::TeamSize;
+            HumanTeam = 0;
+        }
+
         auto Existing = Picked.find((void*)Controller);
         if (Existing != Picked.end())
             return Existing->second;

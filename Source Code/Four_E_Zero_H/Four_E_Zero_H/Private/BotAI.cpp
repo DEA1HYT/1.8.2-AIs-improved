@@ -131,6 +131,10 @@ static void HitLog(const char* Fmt, ...)
     WriteLogText(Line.c_str());
 }
 
+// Set up in FortPlayerControllerAthena.cpp: the game's own placement check and building edit.
+extern uint64_t CantBuild_;
+extern uint64_t ReplaceBuildingActor_;
+
 namespace BotAI
 {
     static std::set<void*> ThankedBots;
@@ -267,7 +271,12 @@ namespace BotAI
     static constexpr double kSniperFightRange = 8000.0;
 
     struct FBotDance { int Until = 0; bool bStarted = false; };
-    struct FBotCamp { bool bHasSpot = false; bool bSettled = false; FVector Spot{}; int PickedTick = 0; };
+    struct FBotCamp
+    {
+        bool bHasSpot = false, bSettled = false, bAvoid = false;
+        FVector Spot{}, Avoid{};
+        int PickedTick = 0, NextLook = 0, AimedSince = -1;
+    };
     struct FBotSkybase
     {
         bool bActive = false, bOver = false;
@@ -5265,6 +5274,44 @@ namespace BotAI
         return Cls;
     }
 
+    // True when a player would be allowed to put this piece here.
+    static bool BotCanPlace(UClass* Class, const FVector& Loc, const FRotator& Rot)
+    {
+        if (!CantBuild_)
+            return true;
+
+        struct FRaw12 { uint8_t Data[0xC]; };
+        struct FRaw24 { uint8_t Data[0x18]; };
+
+        TArray<ABuildingSMActor*> Remove;
+        char Result = 0;
+        __int64 Blocked = 0;
+
+        if (VersionInfo.FortniteVersion >= 27)
+        {
+            TSubclassOf<AActor> Sub(Class);
+            auto Fn = (__int64 (*)(UWorld*, TSubclassOf<AActor>&, FRaw24, FRaw24, bool, TArray<ABuildingSMActor*>*, char*))CantBuild_;
+            Blocked = Fn(UWorld::GetWorld(), Sub, *(const FRaw24*)&Loc, *(const FRaw24*)&Rot, false, &Remove, &Result);
+        }
+        else if (VersionInfo.FortniteVersion >= 20.00)
+        {
+            auto Fn = (__int64 (*)(UWorld*, const UClass*, FRaw24, FRaw24, bool, TArray<ABuildingSMActor*>*, char*))CantBuild_;
+            Blocked = Fn(UWorld::GetWorld(), Class, *(const FRaw24*)&Loc, *(const FRaw24*)&Rot, false, &Remove, &Result);
+        }
+        else
+        {
+            auto Fn = (__int64 (*)(UWorld*, const UClass*, FRaw12, FRaw12, bool, TArray<ABuildingSMActor*>*, char*))CantBuild_;
+            Blocked = Fn(UWorld::GetWorld(), Class, *(const FRaw12*)&Loc, *(const FRaw12*)&Rot, false, &Remove, &Result);
+        }
+
+        if (!Blocked)
+            for (auto& Old : Remove)
+                Old->K2_DestroyActor();
+
+        Remove.Free();
+        return !Blocked;
+    }
+
     static ABuildingSMActor* SpawnBuildPiece(UClass* Class, const FVector& Loc, const FRotator& Rot,
         AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PS)
     {
@@ -5273,6 +5320,9 @@ namespace BotAI
 
         FRotator GridRot = SnapBuildRotation(Rot);
         FVector Snapped = SnapBuildLocation(Loc, GridRot.Yaw);
+
+        if (!BotCanPlace(Class, Snapped, GridRot))
+            return nullptr;
 
         ABuildingSMActor* Building = UWorld::SpawnActorUnfinished<ABuildingSMActor>(Class, Snapped, GridRot, Controller);
         if (!Building)
@@ -17068,6 +17118,21 @@ namespace BotAI
     static constexpr double kBuildCloseRange = 1200.0;  // under 12 m = close-range sequence
 
     static double GStairYawOffset = 0.0;                // set by itself after the first stair
+
+    // H holds the surface height 190 units out on the +X, +Y, -X and -Y sides of a tile whose floor is at PZ.
+    // A real stair is about 335 above PZ on its high side and 50 above PZ on the opposite side. Anything else
+    // (a hillside, a tree, a missing stair) gives -1.
+    static int StairRiseDir(const double H[4], double PZ)
+    {
+        for (int d = 0; d < 4; d++)
+        {
+            const double High = H[d] - PZ, Low = H[(d + 2) % 4] - PZ;
+            if (fabs(High - 335.0) < 60.0 && fabs(Low - 50.0) < 60.0)
+                return d;
+        }
+
+        return -1;
+    }
     static bool GStairCalibrated = false;
 
     struct FBuildSet { UClass* Wall = nullptr; UClass* Floor = nullptr; UClass* Stair = nullptr; UClass* Roof = nullptr; };
@@ -17171,7 +17236,7 @@ namespace BotAI
 
     // Spawns a piece at an exact spot (no wall snapping).
     static ABuildingSMActor* SpawnPieceRaw(UClass* Class, const FVector& Loc, double Yaw, AFortPlayerControllerAthena* Controller,
-        AFortPlayerStateAthena* PS)
+        AFortPlayerStateAthena* PS, bool bCheckRules = true)
     {
         if (!Class || !Controller)
             return nullptr;
@@ -17180,6 +17245,9 @@ namespace BotAI
         Rot.Pitch = 0.0;
         Rot.Yaw = Yaw;
         Rot.Roll = 0.0;
+
+        if (bCheckRules && !BotCanPlace(Class, Loc, Rot))
+            return nullptr;
 
         ABuildingSMActor* Building = UWorld::SpawnActorUnfinished<ABuildingSMActor>(Class, Loc, Rot, Controller);
         if (!Building)
@@ -17216,10 +17284,29 @@ namespace BotAI
         if (!NewClass)
             return false;
 
-        if (P.Actor && ActorIsLive((const UObject*)P.Actor))
-            P.Actor->K2_DestroyActor();
+        ABuildingSMActor* Replacement = nullptr;
 
-        auto Replacement = SpawnPieceRaw(NewClass, P.Loc, P.Yaw, Controller, PS);
+        if (ReplaceBuildingActor_ && P.Actor && ActorIsLive((const UObject*)P.Actor))
+        {
+            auto Old = (ABuildingSMActor*)P.Actor;
+            TSubclassOf<AActor> Sub(NewClass);
+
+            if (VersionInfo.FortniteVersion < 27)
+            {
+                auto Fn = (ABuildingSMActor * (*)(ABuildingSMActor*, unsigned int, TSubclassOf<AActor>, unsigned int, int, bool, AFortPlayerControllerAthena*))ReplaceBuildingActor_;
+                Replacement = Fn(Old, 1, Sub, Old->CurrentBuildingLevel, 0, false, Controller);
+            }
+            else
+            {
+                auto Fn = (ABuildingSMActor * (*)(ABuildingSMActor*, unsigned int, TSubclassOf<AActor>&, unsigned int, int, bool, AFortPlayerControllerAthena*))ReplaceBuildingActor_;
+                Replacement = Fn(Old, 1, Sub, Old->CurrentBuildingLevel, 0, false, Controller);
+            }
+
+            if (Replacement)
+                Replacement->bPlayerPlaced = true;
+        }
+        else
+            Replacement = SpawnPieceRaw(NewClass, P.Loc, P.Yaw, Controller, PS);
 
         if (!Replacement)
         {
@@ -17363,6 +17450,8 @@ namespace BotAI
 
         // never jump up more than a small amount in one tick
         double NZ = Surface + Half + 12.0;
+        if (Moved >= 0.0 && NZ < Loc.Z)
+            NZ = Loc.Z;
         const bool bStillRising = NZ > Loc.Z + 24.0;
         if (bStillRising)
             NZ = Loc.Z + 24.0;
@@ -17511,7 +17600,7 @@ namespace BotAI
             SetBuildDir(F, Dir);
 
             F.Tile = FVector(SnapTile(Loc.X - 256.0) + 256.0, SnapTile(Loc.Y - 256.0) + 256.0, 0.0);
-            F.BaseZ = Feet;
+            F.BaseZ = floor((Feet + 96.0) / kFloor) * kFloor;
 
             if (Life < 30.f)
                 F.Mode = 2;
@@ -17601,28 +17690,24 @@ namespace BotAI
                 static const double DX[4] = { 1.0, 0.0, -1.0, 0.0 };
                 static const double DY[4] = { 0.0, 1.0, 0.0, -1.0 };
                 double H[4] = { -99999.0, -99999.0, -99999.0, -99999.0 };
-                double Best = -1e9, Lowest = 1e9;
-                int BestDir = -1;
 
                 for (int d = 0; d < 4; d++)
                 {
                     double G = 0.0;
 
-                    if (!BotGroundBelow(Pawn, CX + DX[d] * 190.0, CY + DY[d] * 190.0, PZ + 700.0, PZ - 100.0, G))
-                        continue;
-
-                    H[d] = G;
-                    if (G > Best) { Best = G; BestDir = d; }
-                    if (G < Lowest) Lowest = G;
+                    if (BotGroundBelow(Pawn, CX + DX[d] * 190.0, CY + DY[d] * 190.0, PZ + 700.0, PZ - 100.0, G))
+                        H[d] = G;
                 }
+
+                const int BestDir = StairRiseDir(H, PZ);
 
                 static int Lines = 0;
                 if (++Lines <= 10)
                     LogLine("[BUILDFIGHT] Stair probe at X=%.0f Y=%.0f (level floor Z=%.0f): ground +X %.0f, +Y %.0f, -X %.0f, -Y %.0f | placed yaw %.0f | %s.",
                         (float)CX, (float)CY, (float)PZ, (float)H[0], (float)H[1], (float)H[2], (float)H[3], (float)F.PlacedYaw,
-                        (BestDir >= 0 && Best - Lowest >= 80.0) ? "a slope was found" : "NO slope found (the stair is missing or tilted oddly)");
+                        BestDir >= 0 ? "a slope was found" : "NO slope found (the stair is missing or tilted oddly)");
 
-                if (BestDir < 0 || Best - Lowest < 80.0)
+                if (BestDir < 0)
                 {
                     // the probe could not read the stair: assume it rises the way it was placed, and climb that
                     F.StairCX = CX;
@@ -17657,7 +17742,7 @@ namespace BotAI
                 F.StairCY = CY;
                 F.ClimbX = CX + DX[BestDir] * 190.0;
                 F.ClimbY = CY + DY[BestDir] * 190.0;
-                F.ClimbFeet = Best;
+                F.ClimbFeet = H[BestDir];
                 return true;
             };
 
@@ -17869,7 +17954,11 @@ namespace BotAI
                 F.StairCX = F.Tile.X + F.DirX * (512.0 + kStairForwardShift);
                 F.StairCY = F.Tile.Y + F.DirY * (512.0 + kStairForwardShift);
                 F.PlacedYaw = F.DirYaw + GStairYawOffset;
-                Put(Set.Stair, F.StairCX, F.StairCY, Z, F.PlacedYaw);
+                if (!Put(Set.Stair, F.StairCX, F.StairCY, Z, F.PlacedYaw).Actor)
+                {
+                    Abort("the game would not allow that piece there");
+                    return false;
+                }
 
                 F.bOnFloor = false;
                 F.Segments++;
@@ -17917,7 +18006,11 @@ namespace BotAI
 
                 F.StairCX = F.Tile.X + F.DirX * 512.0;
                 F.StairCY = F.Tile.Y + F.DirY * 512.0;
-                Put(Set.Floor, F.StairCX, F.StairCY, Z, F.DirYaw);
+                if (!Put(Set.Floor, F.StairCX, F.StairCY, Z, F.DirYaw).Actor)
+                {
+                    Abort("the game would not allow that piece there");
+                    return false;
+                }
                 F.bOnFloor = true;
                 F.Segments++;
                 F.Step = 5;
@@ -17965,7 +18058,11 @@ namespace BotAI
                 F.StairCX = F.Tile.X + F.DirX * kStairForwardShift;
                 F.StairCY = F.Tile.Y + F.DirY * kStairForwardShift;
                 F.PlacedYaw = F.DirYaw + GStairYawOffset;
-                Put(Set.Stair, F.StairCX, F.StairCY, Z, F.PlacedYaw);
+                if (!Put(Set.Stair, F.StairCX, F.StairCY, Z, F.PlacedYaw).Actor)
+                {
+                    Abort("the game would not allow that piece there");
+                    return false;
+                }
 
                 F.Step = 2;
                 F.NextActTick = GStormTick + BotBuildDelay();
@@ -18198,7 +18295,7 @@ namespace BotAI
         return true;
     }
 
-    static FVector FindBushSpot(UWorld* World, const FVector& MyLoc)
+    static bool FindBushSpot(UWorld* World, const FVector& MyLoc, const FVector* Avoid, FVector& Out)
     {
         static std::vector<FVector> Bushes;
         static int LastScan = -100000;
@@ -18218,8 +18315,9 @@ namespace BotAI
                 if (!All[i])
                     continue;
 
-                const std::string Name = LowerObjectName((const UObject*)All[i]);
-                if (Name.find("bush") != std::string::npos || Name.find("shrub") != std::string::npos)
+                const std::string Name = LowerObjectName((const UObject*)All[i]) + " " + LowerObjectName((const UObject*)All[i]->Class);
+                if (Name.find("bush") != std::string::npos || Name.find("shrub") != std::string::npos ||
+                    Name.find("hedge") != std::string::npos)
                     Bushes.push_back(All[i]->K2_GetActorLocation());
             }
 
@@ -18227,20 +18325,79 @@ namespace BotAI
             LogLine("[ROLE] Found %d bush(es) for campers.", (int)Bushes.size());
         }
 
-        FVector Best = MyLoc;   // no bush nearby: crouch and wait right here
+        bool bFound = false;
         double BestDist = 8000.0 * 8000.0;
 
         for (auto& B : Bushes)
         {
             const double Dx = B.X - MyLoc.X, Dy = B.Y - MyLoc.Y;
-            if (Dx * Dx + Dy * Dy < BestDist && fabs(B.Z - MyLoc.Z) < 600.0)
+            const double Dist = Dx * Dx + Dy * Dy;
+            if (Dist >= BestDist || fabs(B.Z - MyLoc.Z) >= 600.0)
+                continue;
+
+            if (Avoid)   // not this one again, and not towards it
             {
-                BestDist = Dx * Dx + Dy * Dy;
-                Best = B;
+                const double Ax = B.X - Avoid->X, Ay = B.Y - Avoid->Y;
+                if (Ax * Ax + Ay * Ay < 600.0 * 600.0 || Ax * Ax + Ay * Ay < (MyLoc.X - Avoid->X) * (MyLoc.X - Avoid->X) + (MyLoc.Y - Avoid->Y) * (MyLoc.Y - Avoid->Y))
+                    continue;
+            }
+
+            bool bTaken = false;
+            for (auto& Other : BotCamps)
+                if (Other.second.bHasSpot)
+                {
+                    const double Ox = B.X - Other.second.Spot.X, Oy = B.Y - Other.second.Spot.Y;
+                    bTaken |= Ox * Ox + Oy * Oy < 100.0 * 100.0;
+                }
+
+            if (bTaken)
+                continue;
+
+            BestDist = Dist;
+            Out = B;
+            bFound = true;
+        }
+
+        return bFound;
+    }
+
+    // Is an armed enemy pointing their gun right at this bot, with a clear view of it?
+    static bool BotIsAimedAt(UWorld* World, AFortPlayerControllerAthena* Controller, const FVector& MyLoc, FVector& From)
+    {
+        auto GameMode = (AFortGameMode*)World->AuthorityGameMode;
+        if (!GameMode || !GameMode->HasAlivePlayers())
+            return false;
+
+        for (int i = 0; i < GameMode->AlivePlayers.Num(); i++)
+        {
+            auto Other = (AFortPlayerControllerAthena*)GameMode->AlivePlayers[i];
+            if (!Other || Other == Controller)
+                continue;
+
+            auto Them = (AFortPlayerPawnAthena*)Other->Pawn;
+            if (!Them || Them->GetHealth() <= 0.f || !BotHoldingGun(Them))
+                continue;
+
+            const FVector T = Them->K2_GetActorLocation();
+            const double Dx = MyLoc.X - T.X, Dy = MyLoc.Y - T.Y, Dz = MyLoc.Z - (T.Z + 60.0);
+            const double Dist = sqrt(Dx * Dx + Dy * Dy + Dz * Dz);
+            if (Dist > 15000.0 || Dist < 1.0)
+                continue;
+
+            const FRotator Aim = Other->GetControlRotation();
+            const double Yaw = Aim.Yaw * 3.14159265358979323846 / 180.0, Pitch = Aim.Pitch * 3.14159265358979323846 / 180.0;
+            const double Along = Dx * cos(Pitch) * cos(Yaw) + Dy * cos(Pitch) * sin(Yaw) + Dz * sin(Pitch);
+
+            // the aim line passes within 1.5 m of the bot
+            if (Along > 0.0 && Dist * Dist - Along * Along < 150.0 * 150.0 &&
+                BotHasLineOfSight((AAIController*)Controller, (AActor*)Them))
+            {
+                From = T;
+                return true;
             }
         }
 
-        return Best;
+        return false;
     }
 
     // Returns true while the camper is walking to its bush or hiding in it.
@@ -18273,20 +18430,63 @@ namespace BotAI
 
         FBotCamp& Camp = BotCamps[(void*)Pawn];
 
+        // spotted: after a moment's reaction, fight if they are near, otherwise run to other cover
+        FVector Threat{};
+        if (BotIsAimedAt(World, Controller, MyLoc, Threat))
+        {
+            if (Camp.AimedSince < 0)
+                Camp.AimedSince = GStormTick;
+            else if (GStormTick - Camp.AimedSince >= 12)
+            {
+                const double Tx = Threat.X - MyLoc.X, Ty = Threat.Y - MyLoc.Y;
+                Camp.AimedSince = -1;
+                Camp.bHasSpot = false;
+                Camp.bSettled = false;
+                Camp.Avoid = Threat;
+                Camp.bAvoid = true;
+                Camp.NextLook = GStormTick;
+
+                if (Tx * Tx + Ty * Ty < 2500.0 * 2500.0)
+                {
+                    Camp.NextLook = GStormTick + 300;   // no hiding again for 10 s
+                    return false;
+                }
+            }
+        }
+        else
+            Camp.AimedSince = -1;
+
         if (!Camp.bHasSpot)
         {
+            if (GStormTick < Camp.NextLook)
+                return false;   // wander as normal until there is a bush to go to
+
+            if (!FindBushSpot(World, MyLoc, Camp.bAvoid ? &Camp.Avoid : nullptr, Camp.Spot))
+            {
+                Camp.NextLook = GStormTick + 150;
+                return false;
+            }
+
             EnsureRoleGun(Controller, PS, BotGun_Shotgun,
                 L"/Game/Athena/Items/Weapons/WID_Shotgun_Standard_Athena_UC_Ore_T03.WID_Shotgun_Standard_Athena_UC_Ore_T03");
-            Camp.Spot = FindBushSpot(World, MyLoc);
             Camp.bHasSpot = true;
             Camp.PickedTick = GStormTick;
         }
 
         const double Dx = Camp.Spot.X - MyLoc.X, Dy = Camp.Spot.Y - MyLoc.Y;
+        const double Off = Dx * Dx + Dy * Dy;
+        const bool bSlow = GStormTick - Camp.PickedTick > 600;
 
-        // can't get there within 20 s: hide where it is
-        if (Dx * Dx + Dy * Dy < 90.0 * 90.0 || GStormTick - Camp.PickedTick > 600)
+        // crouch only once inside the bush
+        if (Off < 50.0 * 50.0 || (bSlow && Off < 120.0 * 120.0))
             Camp.bSettled = true;
+        else if (bSlow && !Camp.bSettled)   // cannot get in: try a different one
+        {
+            Camp.Avoid = Camp.Spot;
+            Camp.bAvoid = true;
+            Camp.bHasSpot = false;
+            return false;
+        }
 
         FBotBody& Body = BodyIt->second;
 
@@ -18300,40 +18500,49 @@ namespace BotAI
         {
             Body.bHasGoal = true;
             Body.Goal = Camp.Spot;
-            Body.AcceptRadius = 60.f;
+            Body.AcceptRadius = 30.f;
         }
 
         return true;
     }
 
     // Finds which way a freshly placed stair really rises, once per match, so later stairs are rotated correctly.
-    static void CalibrateStair(AFortPlayerPawnAthena* Pawn, double CX, double CY, double PZ, int Dir)
+    // Returns true when this changed the rotation, meaning the stair just placed is facing the wrong way.
+    static bool CalibrateStair(AFortPlayerPawnAthena* Pawn, double CX, double CY, double PZ, int Dir)
     {
         if (GStairCalibrated)
-            return;
+            return false;
 
         static const double DX[4] = { 1.0, 0.0, -1.0, 0.0 };
         static const double DY[4] = { 0.0, 1.0, 0.0, -1.0 };
-        double Best = -1e9, Lowest = 1e9;
-        int BestDir = -1;
+        double H[4] = { -99999.0, -99999.0, -99999.0, -99999.0 };
 
         for (int d = 0; d < 4; d++)
         {
             double G = 0.0;
-            if (!BotGroundBelow(Pawn, CX + DX[d] * 190.0, CY + DY[d] * 190.0, PZ + 700.0, PZ - 100.0, G))
-                continue;
-
-            if (G > Best) { Best = G; BestDir = d; }
-            if (G < Lowest) Lowest = G;
+            if (BotGroundBelow(Pawn, CX + DX[d] * 190.0, CY + DY[d] * 190.0, PZ + 700.0, PZ - 100.0, G))
+                H[d] = G;
         }
 
-        if (BestDir < 0 || Best - Lowest < 80.0)
-            return;
+        const int BestDir = StairRiseDir(H, PZ);
+        if (BestDir < 0)
+        {
+            static int Lines = 0;
+            if (++Lines <= 10)
+                LogLine("[ROLE] Could not read the stair: ground +X %.0f, +Y %.0f, -X %.0f, -Y %.0f above a floor at %.0f.",
+                    (float)H[0], (float)H[1], (float)H[2], (float)H[3], (float)PZ);
+            return false;
+        }
 
         double Off = fmod((double)Dir * 90.0 + GStairYawOffset - (double)BestDir * 90.0, 360.0);
         if (Off < 0.0) Off += 360.0;
-        GStairYawOffset = fmod(round(Off / 90.0) * 90.0, 360.0);
+        Off = fmod(round(Off / 90.0) * 90.0, 360.0);
+
+        const bool bChanged = Off != GStairYawOffset;
+        GStairYawOffset = Off;
         GStairCalibrated = true;
+        LogLine("[ROLE] Stair rotation offset is %.0f.", (float)Off);
+        return bChanged;
     }
 
     static void RemovePiece(AActor*& Piece)
@@ -18420,7 +18629,7 @@ namespace BotAI
                 auto Class = Deco ? Deco->BlueprintClass.Get() : nullptr;
 
                 if (Class)
-                    Sky.Pad = (AActor*)SpawnPieceRaw(Class, FVector(MyLoc.X, MyLoc.Y, MyLoc.Z - Half), 0.0, Controller, PS);
+                    Sky.Pad = (AActor*)SpawnPieceRaw(Class, FVector(MyLoc.X, MyLoc.Y, MyLoc.Z - Half), 0.0, Controller, PS, false);
             }
 
             LogLine("[ROLE] '%s' is bailing out of its skybase with a %s jump pad.", SafeNameOf(PS).c_str(),
@@ -18728,7 +18937,7 @@ namespace BotAI
             Sky.Dir = bCircleKnown ? DirTo(Circle.X - MyLoc.X, Circle.Y - MyLoc.Y) : rand() % 4;
             Sky.X = SnapTile(MyLoc.X - 256.0) + 256.0;
             Sky.Y = SnapTile(MyLoc.Y - 256.0) + 256.0;
-            Sky.BaseZ = MyLoc.Z - Half;
+            Sky.BaseZ = floor((MyLoc.Z - Half + 96.0) / kFloor) * kFloor;
             LogLine("[ROLE] '%s' is building a skybase.", SafeNameOf(PS).c_str());
         }
 
@@ -18783,9 +18992,21 @@ namespace BotAI
             const double Z = Sky.BaseZ + (double)Sky.Level * 384.0;
             Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Stair, FVector(Sky.X, Sky.Y, Z),
                 (double)Sky.Dir * 90.0 + GStairYawOffset, Controller, PS);
-            CalibrateStair(Pawn, Sky.X, Sky.Y, Z, Sky.Dir);
-            if (Sky.Last)
-                Sky.Pieces.push_back({ Sky.Last, 0.f });
+            if (CalibrateStair(Pawn, Sky.X, Sky.Y, Z, Sky.Dir))
+            {
+                RemovePiece(Sky.Last);
+                Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Stair, FVector(Sky.X, Sky.Y, Z),
+                    (double)Sky.Dir * 90.0 + GStairYawOffset, Controller, PS);
+            }
+            if (!Sky.Last)   // blocked: give up here
+            {
+                if (Sky.Level == 0)
+                    Sky.bOver = true;
+                else
+                    TickBotPadEscape(Controller, PS, Pawn, Target, MyLoc, Sky);
+                return true;
+            }
+            Sky.Pieces.push_back({ Sky.Last, 0.f });
             Sky.Level++;
             return true;
         }
@@ -18837,6 +19058,23 @@ namespace BotAI
             return true;
 
         case 4:   // walk onto the new floor
+            if (!Sky.Last)   // refused: only go on if one of its own pieces is already there
+            {
+                bool bThere = false;
+                for (auto& Piece : Sky.Pieces)
+                    if (Piece.first && ActorIsLive((const UObject*)Piece.first))
+                    {
+                        const FVector P = Piece.first->K2_GetActorLocation();
+                        bThere |= fabs(P.X - Sky.X) < 10.0 && fabs(P.Y - Sky.Y) < 10.0 && fabs(P.Z - Sky.TopZ) < 10.0;
+                    }
+
+                if (!bThere)
+                {
+                    TickBotPadEscape(Controller, PS, Pawn, Target, MyLoc, Sky);
+                    return true;
+                }
+            }
+
             Path.bOnFloor = true;
             Path.Level = 0;
             Path.BaseZ = Sky.TopZ;

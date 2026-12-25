@@ -8,6 +8,7 @@
 #include <atomic>
 #include <vector>
 #include <cwctype>
+#include <map>
 
 bool bEOREnabled = true;
 bool bDisablePreEdits = false;
@@ -958,6 +959,97 @@ static int ReportGlidersGuarded(ULONGLONG Now)
     }
 }
 
+// ---- 100% sniper accuracy, switched by the server's Misc tab ----
+static FName GNameClientMessage;
+
+static void ApplySniperSpread(bool bNoSpread)
+{
+    static std::map<float*, float> Original;   // every value we may change, with what it was
+    static bool bFound = false;
+    static int Applied = -1;
+
+    if (Applied == (int)bNoSpread || (!bFound && !bNoSpread))
+        return;
+
+    if (!bFound)
+    {
+        auto Struct = FindStruct("FortRangedWeaponStats");
+        if (!Struct)
+            return;
+
+        const uint32 Offsets[2] = { Struct->GetOffset("Spread"), Struct->GetOffset("SpreadDownsights") };
+
+        for (int i = 0; i < TUObjectArray::Num(); i++)
+        {
+            auto Object = TUObjectArray::GetObjectByIndex(i);
+            if (!Object || !Object->Class)
+                continue;
+
+            const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+            if (Class != L"DataTable" && Class != L"CompositeDataTable")
+                continue;
+
+            if (WideObjectName(Object).find(L"RangedWeapons") == std::wstring::npos)
+                continue;
+
+            auto& Rows = *(TMap<FName, uint8*>*)(__int64(Object) + 0x30);
+            Rows.Search([&](FName& Key, uint8* Row)
+            {
+                const auto Name = Key.ToString();
+                if (Row && std::string(Name.c_str()).find("Sniper") != std::string::npos)
+                {
+                    for (uint32 Offset : Offsets)
+                    {
+                        if (Offset == (uint32)-1 || Offset > 0x1000)
+                            continue;
+
+                        float* Value = (float*)(Row + Offset);
+                        Original.emplace(Value, *Value);
+                    }
+                }
+                return false;   // keep going through every row
+            });
+        }
+
+        bFound = !Original.empty();
+        if (!bFound)
+            return;   // weapons not loaded yet, try again on the next message
+    }
+
+    for (auto& Entry : Original)
+        *Entry.first = bNoSpread ? 0.f : Entry.second;
+
+    Applied = (int)bNoSpread;
+    TellServer(std::wstring(L"sniper accuracy ") + (bNoSpread ? L"set to 100%" : L"back to normal") + L" (" +
+        std::to_wstring(Original.size()) + L" values).");
+}
+
+static int ApplySniperSpreadGuarded(bool bNoSpread)
+{
+    __try
+    {
+        ApplySniperSpread(bNoSpread);
+        return 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 1;
+    }
+}
+
+// True when a ClientMessage was the server's setting rather than something to show.
+static bool HandleSpreadMessage(void* Params)
+{
+    const wchar_t* Text = *(const wchar_t**)Params;
+    const int32 Length = *(const int32*)((uint8*)Params + 8);
+
+    if (!Text || Length < 15 || wcsncmp(Text, L"E0H_NOSPREAD ", 13) != 0)
+        return false;
+
+    ApplySniperSpreadGuarded(Text[13] == L'1');
+    return true;
+}
+
 static void BeforeEvent(UObject* Object, UFunction* Function, void* Params)
 {
     const int32 Name = Function->Name.ComparisonIndex;
@@ -1074,6 +1166,16 @@ static void ProcessEventHook(UObject* Object, UFunction* Function, void* Params)
     if (GInOurCode || GFaults >= 3 || GameThread == 0 || !Function || GetCurrentThreadId() != GameThread)
         return ProcessEventOG(Object, Function, Params);
 
+    if (Params && Function->Name.ComparisonIndex == GNameClientMessage.ComparisonIndex)
+    {
+        GInOurCode++;
+        const bool bOurs = HandleSpreadMessage(Params);
+        GInOurCode--;
+
+        if (bOurs)
+            return;
+    }
+
     GInOurCode++;
     const int BeforeFault = BeforeEventGuarded(Object, Function, Params);
     GInOurCode--;
@@ -1168,6 +1270,7 @@ static void InstallGameThreadHook()
     GNameOnRepDeathInfo = FName(L"OnRep_DeathInfo");
     GNameUpdateKillFeed = FName(L"UpdateKillFeed");
     GNameClientReportKill = FName(L"ClientReportKill");
+    GNameClientMessage = FName(L"ClientMessage");
     GNameServerCreateBuildingActor = FName(L"ServerCreateBuildingActor");
 
 }

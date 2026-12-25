@@ -279,6 +279,8 @@ namespace BotAI
     };
     struct FBotSkybase
     {
+        int DeckCount = 0, DeckDir = 0, DeckTick = 0;   // the platform built around the first top floor
+        double DeckX = 0.0, DeckY = 0.0;
         bool bActive = false, bOver = false;
         int Stage = 0;               // 0 stairs up, 1 step down, 2 shoot out the top stair, 3 lay floor, 4 walk, 5 up there
         int Level = 0, Dir = 0, StageTick = 0, Bridges = 0, CoverTick = 0;
@@ -6167,6 +6169,142 @@ namespace BotAI
         return true;
     }
 
+    // ---- Learning: bots try fighting styles, and the ones that win fights get picked more next time ----
+    struct FBotStyle
+    {
+        const char* Name;
+        int JumpChance;        // percent chance to jump at each change of direction
+        int MinTicks, MaxTicks; // how long one strafe step lasts
+        double Range;          // multiplier on the preferred fighting distance
+    };
+
+    static const FBotStyle BotStyles[] =
+    {
+        { "balanced", 20, 14, 38, 1.0 },
+        { "jumpy",    55, 10, 28, 1.0 },
+        { "twitchy",  20,  7, 18, 1.0 },
+        { "steady",    5, 30, 65, 1.0 },
+        { "rusher",   35, 12, 30, 0.6 },
+        { "distant",  10, 18, 45, 1.5 },
+    };
+    static constexpr int kBotStyleCount = sizeof(BotStyles) / sizeof(BotStyles[0]);
+
+    static double BotStyleWins[kBotStyleCount] = {};
+    static double BotStyleLosses[kBotStyleCount] = {};
+    static std::map<void*, int> BotStyleOf;   // by the bot's player state
+
+    // BotLearning.txt, next to the server DLL.
+    static std::string BotLearningPath()
+    {
+        HMODULE Self = nullptr;
+        char Path[MAX_PATH]{};
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                (LPCSTR)&BotStyles, &Self))
+            GetModuleFileNameA(Self, Path, MAX_PATH);
+
+        std::string Full = Path;
+        const size_t Slash = Full.find_last_of("\\/");
+        return (Slash == std::string::npos ? std::string() : Full.substr(0, Slash + 1)) + "BotLearning.txt";
+    }
+
+    static void BotLearningLoad()
+    {
+        static bool bLoaded = false;
+        if (bLoaded)
+            return;
+        bLoaded = true;
+
+        FILE* File = nullptr;
+        if (fopen_s(&File, BotLearningPath().c_str(), "r") != 0 || !File)
+            return;
+
+        int Index = 0;
+        double Wins = 0.0, Losses = 0.0;
+        while (fscanf_s(File, "%d %lf %lf", &Index, &Wins, &Losses) == 3)
+        {
+            if (Index >= 0 && Index < kBotStyleCount && Wins >= 0.0 && Losses >= 0.0)
+            {
+                BotStyleWins[Index] = Wins;
+                BotStyleLosses[Index] = Losses;
+            }
+        }
+        fclose(File);
+    }
+
+    static void BotLearningSave()
+    {
+        FILE* File = nullptr;
+        if (fopen_s(&File, BotLearningPath().c_str(), "w") != 0 || !File)
+            return;
+
+        for (int i = 0; i < kBotStyleCount; i++)
+            fprintf(File, "%d %.1f %.1f\n", i, BotStyleWins[i], BotStyleLosses[i]);
+        fclose(File);
+    }
+
+    static const FBotStyle& BotStyleFor(void* PlayerState)
+    {
+        BotLearningLoad();
+
+        auto It = BotStyleOf.find(PlayerState);
+        if (It != BotStyleOf.end())
+            return BotStyles[It->second];
+
+        // Mostly the best so far, sometimes another one so it keeps finding out.
+        int Pick = rand() % kBotStyleCount;
+        if (rand() % 100 >= 25)
+        {
+            double Best = -1.0;
+            for (int i = 0; i < kBotStyleCount; i++)
+            {
+                const double Rate = (BotStyleWins[i] + 1.0) / (BotStyleWins[i] + BotStyleLosses[i] + 2.0);
+                if (Rate > Best)
+                {
+                    Best = Rate;
+                    Pick = i;
+                }
+            }
+        }
+
+        BotStyleOf[PlayerState] = Pick;
+        return BotStyles[Pick];
+    }
+
+    static void BotLearnFromKill(AFortPlayerStateAthena* Victim, AFortPlayerStateAthena* Killer)
+    {
+        if (!Victim || !Killer)
+            return;
+
+        BotLearningLoad();
+
+        auto V = BotStyleOf.find((void*)Victim);
+        auto K = BotStyleOf.find((void*)Killer);
+
+        // Fights against real players count three times as much.
+        const bool bHumanKiller = K == BotStyleOf.end() && Killer->HasbIsABot() && !Killer->bIsABot;
+        const bool bHumanVictim = V == BotStyleOf.end() && Victim->HasbIsABot() && !Victim->bIsABot;
+
+        if (V != BotStyleOf.end())
+            BotStyleLosses[V->second] += bHumanKiller ? 3.0 : 1.0;
+        if (K != BotStyleOf.end())
+            BotStyleWins[K->second] += bHumanVictim ? 3.0 : 1.0;
+
+        // Let old matches fade, so bots adapt if you change how you play.
+        for (int i = 0; i < kBotStyleCount; i++)
+        {
+            if (BotStyleWins[i] + BotStyleLosses[i] > 200.0)
+            {
+                BotStyleWins[i] *= 0.5;
+                BotStyleLosses[i] *= 0.5;
+            }
+        }
+
+        if (V != BotStyleOf.end())
+            BotStyleOf.erase(V);
+
+        BotLearningSave();
+    }
+
     struct FDeathFacts
     {
         AFortPlayerStateAthena* Victim = nullptr;
@@ -6262,6 +6400,8 @@ namespace BotAI
 
         if (!Killer && Storm == 1 && NoKillerBecause.find("storm") == std::string::npos)
             NoKillerBecause += ", in the storm";
+
+        BotLearnFromKill(Victim, Killer);
 
         uint8 Cause = 0;
         std::string CauseFrom;
@@ -9718,6 +9858,11 @@ namespace BotAI
 
         const float* D = Numbers.Dmg;
         const float* R = Numbers.Rng;
+
+        // A player's shot stops at the gun's max range, so a bot's does too.
+        if (R[3] > 0.f && DistanceUnits > R[3])
+            return 0.f;
+
         float Damage = D[0];
 
         if (R[0] > 0.f && DistanceUnits > R[0] && D[1] > 0.f && R[1] > R[0])
@@ -18671,9 +18816,28 @@ namespace BotAI
 
     // Bridges to a falling supply drop, catches it on a floor and loots it.
     // Returns: 0 no drop to chase, 1 waiting for it (free to shoot), 2 busy building or walking.
+    // Skybases are brick or metal (each bot has a favourite). Wood is the fallback, or for emergency cover.
+    static AActor* SkyPiece(UClass* FBuildSet::* Kind, const FVector& Loc, double Yaw, AFortPlayerControllerAthena* Controller,
+        AFortPlayerStateAthena* PS, AFortPlayerPawnAthena* Pawn, bool bEmergency = false)
+    {
+        const int Favourite = 1 + (int)((BotPersonalSeed((void*)Pawn) / 100) % 2);   // 1 brick, 2 metal
+        const int Order[3] = { bEmergency ? 0 : Favourite, bEmergency ? Favourite : 3 - Favourite, bEmergency ? 3 - Favourite : 0 };
+
+        for (int Material : Order)
+        {
+            if (auto Piece = SpawnPieceRaw(GBuildSets[Material].*Kind, Loc, Yaw, Controller, PS))
+                return (AActor*)Piece;
+        }
+        return nullptr;
+    }
+
     static int TickBotDropCatch(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PS, FBotSkybase& Sky,
         bool bCircleKnown, const FVector& Circle, double Radius)
     {
+        auto Pawn = (AFortPlayerPawnAthena*)Controller->Pawn;
+        if (!Pawn)
+            return 0;
+
         static std::set<void*> Claimed;   // one skybaser per drop
         static auto DropClass = FindClass("FortAthenaSupplyDrop");
 
@@ -18811,7 +18975,7 @@ namespace BotAI
 
                 if (bBuild)
                 {
-                    Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Floor, FVector(Sky.X, Sky.Y, Sky.TopZ), 0.0, Controller, PS);
+                    Sky.Last = SkyPiece(&FBuildSet::Floor, FVector(Sky.X, Sky.Y, Sky.TopZ), 0.0, Controller, PS, Pawn);
                     if (Sky.Last)
                         Sky.Pieces.push_back({ Sky.Last, 0.f });
                 }
@@ -18828,7 +18992,7 @@ namespace BotAI
         // next to it: lay the floor that catches it, without standing underneath
         if (Tiles == 1 && !Sky.CatchFloor)
         {
-            Sky.CatchFloor = (AActor*)SpawnPieceRaw(GBuildSets[0].Floor, FVector(Tx, Ty, Sky.TopZ), 0.0, Controller, PS);
+            Sky.CatchFloor = SkyPiece(&FBuildSet::Floor, FVector(Tx, Ty, Sky.TopZ), 0.0, Controller, PS, Pawn);
             if (Sky.CatchFloor)
                 Sky.Pieces.push_back({ Sky.CatchFloor, 0.f });
         }
@@ -18969,13 +19133,13 @@ namespace BotAI
             Sky.X += DX[Sky.Dir] * 512.0;
             Sky.Y += DY[Sky.Dir] * 512.0;
             const double Z = Sky.BaseZ + (double)Sky.Level * 384.0;
-            Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Stair, FVector(Sky.X, Sky.Y, Z),
-                (double)Sky.Dir * 90.0 + GStairYawOffset, Controller, PS);
+            Sky.Last = SkyPiece(&FBuildSet::Stair, FVector(Sky.X, Sky.Y, Z),
+                (double)Sky.Dir * 90.0 + GStairYawOffset, Controller, PS, Pawn);
             if (CalibrateStair(Pawn, Sky.X, Sky.Y, Z, Sky.Dir))
             {
                 RemovePiece(Sky.Last);
-                Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Stair, FVector(Sky.X, Sky.Y, Z),
-                    (double)Sky.Dir * 90.0 + GStairYawOffset, Controller, PS);
+                Sky.Last = SkyPiece(&FBuildSet::Stair, FVector(Sky.X, Sky.Y, Z),
+                    (double)Sky.Dir * 90.0 + GStairYawOffset, Controller, PS, Pawn);
             }
             if (!Sky.Last)   // blocked: give up here
             {
@@ -19030,7 +19194,7 @@ namespace BotAI
             Sky.TopZ = Sky.BaseZ + (double)(kSkybaseLevels - 1) * 384.0;
             Sky.X += DX[Sky.Dir] * 512.0;
             Sky.Y += DY[Sky.Dir] * 512.0;
-            Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Floor, FVector(Sky.X, Sky.Y, Sky.TopZ), 0.0, Controller, PS);
+            Sky.Last = SkyPiece(&FBuildSet::Floor, FVector(Sky.X, Sky.Y, Sky.TopZ), 0.0, Controller, PS, Pawn);
             if (Sky.Last)
                 Sky.Pieces.push_back({ Sky.Last, 0.f });
             Sky.Stage = 4;
@@ -19066,6 +19230,27 @@ namespace BotAI
         }
 
         // ---- up there ----
+        // Widen the top into a 3x3 platform. Each piece touches one already placed, so nothing floats.
+        if (Sky.Bridges == 0 && Sky.DeckCount < 8 && GStormTick - Sky.DeckTick >= 8)
+        {
+            static const int Forward[8] = { 0, 0, 1, 1, 1, 2, 2, 2 };
+            static const int Sideways[8] = { -1, 1, 0, -1, 1, 0, -1, 1 };
+            if (Sky.DeckCount == 0)
+            {
+                Sky.DeckX = Sky.X;
+                Sky.DeckY = Sky.Y;
+                Sky.DeckDir = Sky.Dir;
+            }
+
+            const int Side = (Sky.DeckDir + 1) % 4;
+            const int n = Sky.DeckCount++;
+            const double Px = Sky.DeckX + (DX[Sky.DeckDir] * Forward[n] + DX[Side] * Sideways[n]) * 512.0;
+            const double Py = Sky.DeckY + (DY[Sky.DeckDir] * Forward[n] + DY[Side] * Sideways[n]) * 512.0;
+            if (auto Floor = SkyPiece(&FBuildSet::Floor, FVector(Px, Py, Sky.TopZ), 0.0, Controller, PS, Pawn))
+                Sky.Pieces.push_back({ Floor, 0.f });
+            Sky.DeckTick = GStormTick;
+        }
+
         SetBotVelocity(Pawn, 0.0, 0.0, 0.0);
 
         auto Hurt = BotLastDamager.find((void*)Controller);
@@ -19095,10 +19280,14 @@ namespace BotAI
             Sky.Dir = DirTo(Cx, Cy);
             Sky.X += DX[Sky.Dir] * 512.0;
             Sky.Y += DY[Sky.Dir] * 512.0;
-            Sky.Last = (AActor*)SpawnPieceRaw(GBuildSets[0].Floor, FVector(Sky.X, Sky.Y, Sky.TopZ), 0.0, Controller, PS);
+            Sky.Last = SkyPiece(&FBuildSet::Floor, FVector(Sky.X, Sky.Y, Sky.TopZ), 0.0, Controller, PS, Pawn);
             if (Sky.Last)
                 Sky.Pieces.push_back({ Sky.Last, 0.f });
-            Sky.Bridges++;
+            const int Side = (Sky.Dir + 1) % 4;
+        if (auto Floor = SkyPiece(&FBuildSet::Floor, FVector(Sky.X + DX[Side] * 512.0, Sky.Y + DY[Side] * 512.0, Sky.TopZ), 0.0,
+                Controller, PS, Pawn))
+            Sky.Pieces.push_back({ Floor, 0.f });
+        Sky.Bridges++;
             Sky.Stage = 4;
             return true;
         }
@@ -19108,8 +19297,9 @@ namespace BotAI
             for (int d = 0; d < 4; d++)
             {
                 RemovePiece(Sky.Cover[d]);
-                Sky.Cover[d] = (AActor*)SpawnPieceRaw(GBuildSets[0].Wall,
-                    FVector(Sky.X + DX[d] * 256.0, Sky.Y + DY[d] * 256.0, Sky.TopZ), (double)d * 90.0, Controller, PS);
+                Sky.Cover[d] = SkyPiece(&FBuildSet::Wall,
+                    FVector(Sky.X + DX[d] * 256.0, Sky.Y + DY[d] * 256.0, Sky.TopZ), (double)d * 90.0, Controller, PS, Pawn,
+                    Pawn->GetHealth() + Pawn->GetShield() < 50.f);
             }
             Sky.CoverTick = GStormTick;
         }
@@ -19260,6 +19450,85 @@ namespace BotAI
             M.HoldTicks++;
 
         return true;
+    }
+
+    // ---- Lifelike combat movement: uneven strafing, pauses, jumps, and flinching when hit ----
+    struct FBotFootwork
+    {
+        int NextTick = 0;
+        int NextJumpTick = 0;
+        float LastLife = 0.f;
+        double Side = 1.0;
+    };
+
+    static std::map<void*, FBotFootwork> BotFootworks;
+
+    static void BotHop(AFortPlayerPawnAthena* Pawn, FBotFootwork& F, int Tick)
+    {
+        if (Tick < F.NextJumpTick || !Pawn->HasCharacterMovement() || !Pawn->CharacterMovement ||
+            !Pawn->CharacterMovement->HasMovementMode() || Pawn->CharacterMovement->MovementMode != 1)
+            return;
+
+        Pawn->LaunchCharacterJump(FVector(0.0, 0.0, 450.0), false, nullptr, true);
+        F.NextJumpTick = Tick + 30 + rand() % 30;
+    }
+
+    static void BotFightFootwork(AFortPlayerStateAthena* PS, AFortPlayerPawnAthena* Pawn, ::AAIController* AIController,
+        const FVector& MyLoc, double Dx, double Dy, double Flat, double Preferred, int Tick)
+    {
+        const FBotStyle& Style = BotStyleFor((void*)PS);
+        FBotFootwork& F = BotFootworks[(void*)Pawn];
+
+        const float Life = Pawn->GetHealth() + Pawn->GetShield();
+        const bool bHit = F.LastLife > 0.f && Life < F.LastLife - 1.f;
+        F.LastLife = Life;
+
+        // Just got hit: change direction straight away (but not on every bullet).
+        if (bHit && F.NextTick - Tick > 6)
+            F.NextTick = Tick + 3 + rand() % 4;
+
+        if (Tick < F.NextTick)
+            return;
+
+        F.NextTick = Tick + Style.MinTicks + rand() % (Style.MaxTicks - Style.MinTicks + 1);
+
+        if (rand() % 100 < 70)
+            F.Side = -F.Side;
+
+        // Drift towards the distance this style likes while stepping sideways.
+        const double Forward = Flat > Preferred * 1.15 ? 0.6 : (Flat < Preferred * 0.6 ? -0.6 : 0.0);
+        double Mx = -Dy / Flat * F.Side + Dx / Flat * Forward;
+        double My = Dx / Flat * F.Side + Dy / Flat * Forward;
+        const double Length = sqrt(Mx * Mx + My * My);
+        Mx /= Length;
+        My /= Length;
+
+        const double Half = BotHalfHeight(Pawn);
+        if (!BotDirectionSafe(Pawn, MyLoc, Half, Mx, My))
+        {
+            F.Side = -F.Side;
+            Mx = -Mx;
+            My = -My;
+            if (!BotDirectionSafe(Pawn, MyLoc, Half, Mx, My))
+                return;
+        }
+
+        // Now and then stand still for a beat, like a player lining up a shot.
+        if (!bHit && rand() % 100 < 12)
+        {
+            BotStopWalkingGuarded(AIController);
+            return;
+        }
+
+        const double Step = 250.0 + rand() % 350;
+        FVector Goal = MyLoc;
+        Goal.X += Mx * Step;
+        Goal.Y += My * Step;
+        BotMoveTo(AIController, Pawn, Goal, 60.f);
+
+        const int Chance = Style.JumpChance * FConfiguration::BotDifficulty / 4 + (bHit ? 25 : 0);
+        if (rand() % 100 < Chance)
+            BotHop(Pawn, F, Tick);
     }
 
     static void TickMovement(UWorld* World, AFortGameStateAthena* GameState, AFortGameMode* GameMode)
@@ -19737,9 +20006,10 @@ namespace BotAI
             }
             // how close this bot wants to be depends on the gun in its hands
             const int HeldKind = BotHeldKind(Pawn);
-            const double PreferredRange = HeldKind == BotGun_Shotgun ? 500.0 : HeldKind == BotGun_Smg ? 1000.0 :
+            const double PreferredRange = (FConfiguration::BotDifficulty >= 2 ? BotStyleFor((void*)PlayerState).Range : 1.0) *
+            (HeldKind == BotGun_Shotgun ? 500.0 : HeldKind == BotGun_Smg ? 1000.0 :
                 HeldKind == BotGun_Pistol ? 1500.0 : HeldKind == BotGun_Sniper ? 6000.0 :
-                (HeldKind == BotGun_Rifle || HeldKind == BotGun_Launcher) ? 2500.0 : 600.0;
+                (HeldKind == BotGun_Rifle || HeldKind == BotGun_Launcher) ? 2500.0 : 600.0);
 
             const bool bMayFight = FConfiguration::bBotCombatEnabled && bCombatOpen && !bRotate;
 
@@ -20146,6 +20416,13 @@ namespace BotAI
                             BotMoveTo(AIController, Pawn, Goal, 400.f);
                         }
 
+                        // A hop now and then on the way over, more when being shot at.
+                        if (FConfiguration::BotDifficulty >= 2 && rand() % (BotWasShotBy((void*)Controller, Target) ? 45 : 200) == 0 &&
+                            GoalLen > 600.0 && !BotLedgeAhead(Pawn, MyLoc, GoalDx, GoalDy))
+                        {
+                            BotHop(Pawn, BotFootworks[(void*)Pawn], reportCounter_forDir);
+                        }
+
                         static std::map<void*, FVector> ChaseOrigin;
                         static std::map<void*, int> ChaseCheckTick;
 
@@ -20182,6 +20459,11 @@ namespace BotAI
                             ChaseOrigin[Pawn] = MyLoc;
                             ChaseCheckTick[Pawn] = reportCounter_forDir;
                         }
+                    }
+                    else if (Flat > 1.0 && bTargetVisible && HeldKind != BotGun_Sniper && FConfiguration::BotDifficulty >= 2)
+                    {
+                        BotStoppedForFight.erase((void*)Pawn);
+                        BotFightFootwork(PlayerState, Pawn, AIController, MyLoc, tdx, tdy, Flat, PreferredRange, reportCounter_forDir);
                     }
                     else if (Flat > 1.0 && ((HeldKind == BotGun_Sniper && Flat < 2500.0) ||
                         (FConfiguration::BotDifficulty >= 2 && (HeldKind == BotGun_Rifle || HeldKind == BotGun_Pistol) && Flat > 600.0)))

@@ -722,6 +722,7 @@ void GUI::Init()
             ImGui::Checkbox("Infinite Materials", &FConfiguration::bInfiniteMats);
             ImGui::Checkbox("Infinite Ammo", &FConfiguration::bInfiniteAmmo);
             ImGui::Checkbox("Keep Inventory", &FConfiguration::bKeepInventory);
+            ImGui::Checkbox("100% Sniper Accuracy", &FConfiguration::bSniperNoSpread);
 
             ImGui::SliderInt("Siphon Amount:", &FConfiguration::SiphonAmount, 0, 200);
             ImGui::SliderInt("Tick Rate:", &FConfiguration::MaxTickRate, 30, 120);

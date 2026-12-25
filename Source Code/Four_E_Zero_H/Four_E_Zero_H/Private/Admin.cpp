@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "../Public/Admin.h"
 #include "../Public/BotAI.h"
+#include "../Public/Configuration.h"
 #include "../../Engine/Public/NetDriver.h"
 #include "../../FortniteGame/Public/FortGameMode.h"
 #include "../../FortniteGame/Public/FortGameStateAthena.h"
@@ -283,12 +284,26 @@ namespace Admin
         if (!World || !GameMode || !GameMode->HasAlivePlayers())
             return;
 
+        // Bullet spread is worked out on each player's own game, so tell their client DLL the setting.
+        static ULONGLONG NextSpreadNote = 0;
+        static bool bEverOn = false;
+        bEverOn |= FConfiguration::bSniperNoSpread;
+        const bool bSendSpread = bEverOn && Now >= NextSpreadNote;
+        if (bSendSpread)
+            NextSpreadNote = Now + 3000;
+
         std::vector<FPlayer> Players;
         for (int i = 0; i < GameMode->AlivePlayers.Num(); i++)
         {
             auto PC = (AFortPlayerControllerAthena*)GameMode->AlivePlayers[i];
             if (!PC || !PC->PlayerState || (PC->PlayerState->HasbIsABot() && PC->PlayerState->bIsABot))
                 continue;
+
+            if (bSendSpread)
+            {
+                float LifeTime = 1.f;
+                PC->ClientMessage(FString(FConfiguration::bSniperNoSpread ? L"E0H_NOSPREAD 1" : L"E0H_NOSPREAD 0"), FName(), LifeTime);
+            }
 
             Players.push_back({ PC, BotAI::DisplayName(PC->PlayerState), (int)PC->PlayerState->TeamIndex, PC->MyFortPawn != nullptr });
         }

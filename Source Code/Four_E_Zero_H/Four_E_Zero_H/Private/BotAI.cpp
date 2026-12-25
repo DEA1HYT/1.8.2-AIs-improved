@@ -15588,6 +15588,9 @@ namespace BotAI
         return true;    // bots always sprint
     }
 
+    // A bot can never notice or hold a target further away than this (units: 8000 = 80 m).
+    static constexpr double kBotSightRange = 8000.0;
+
     static bool BotWasShotBy(void* ControllerKey, AFortPlayerPawnAthena* Target)
     {
         if (!Target || !Target->Controller)

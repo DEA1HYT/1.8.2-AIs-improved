@@ -164,6 +164,7 @@ struct FConfiguration
     static inline auto BotCount = 49;
     static inline bool bSquadFill = true;
     static inline bool bBotTeammates = true;
+    static inline bool bSniperNoSpread = false;
 
     static inline auto HotDropPoi = "";
 

@@ -1735,9 +1735,11 @@ uint8_t AFortGameMode::PickTeam(AFortGameMode* GameMode, uint8_t PreferredTeam, 
 
         // the host changed Solo / Duo / Squad: start a fresh team for whoever joins next
         static int LastTeamSize = 0;
-        if (LastTeamSize != FConfiguration::TeamSize)
+        static bool bLastFill = true;
+        if (LastTeamSize != FConfiguration::TeamSize || bLastFill != FConfiguration::bSquadFill)
         {
             LastTeamSize = FConfiguration::TeamSize;
+            bLastFill = FConfiguration::bSquadFill;
             HumanTeam = 0;
         }
 
@@ -1745,7 +1747,7 @@ uint8_t AFortGameMode::PickTeam(AFortGameMode* GameMode, uint8_t PreferredTeam, 
         if (Existing != Picked.end())
             return Existing->second;
 
-        if (HumanTeam == 0 || HumansOnTeam >= FConfiguration::TeamSize)
+        if (!FConfiguration::bSquadFill || HumanTeam == 0 || HumansOnTeam >= FConfiguration::TeamSize)
         {
             HumanTeam = CurrentTeam++;
             HumansOnTeam = 0;

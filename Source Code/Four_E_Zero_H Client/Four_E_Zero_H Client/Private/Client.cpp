@@ -9,6 +9,7 @@
 #include <vector>
 #include <cwctype>
 #include <map>
+#include "../Public/GameOptions.h"
 
 bool bEOREnabled = true;
 bool bDisablePreEdits = false;
@@ -36,10 +37,36 @@ void* SelectReset(void* a1)
 
     return result;
 }
+// An edit press waiting out the hold time. Game thread only.
+static AFortPlayerControllerAthena* GPendingEdit = nullptr;
+static ULONGLONG GPendingEditAt = 0;
+static WORD GPendingButtons = 0;
+
+static int32 ReflectedOffset(const UObject* Object, const char* Name);
+
 void PerformBuildingEditInteraction(AFortPlayerControllerAthena* _this)
 {
     if (bDisablePreEdits && _this->TargetedBuilding->IsA<ABuildingPlayerPrimitivePreview>())
         return;
+
+    if (GameOptions::EditHoldMs > 0)
+    {
+        // Confirming or leaving an edit stays instant.
+        const int32 Editing = ReflectedOffset(_this, "EditBuildingActor");
+
+        XINPUT_STATE Pad{};
+        const WORD Buttons = GameOptions::ReadPad(Pad) ? Pad.Gamepad.wButtons : 0;
+        const bool bKey = (GetAsyncKeyState('G') & 0x8000) != 0;
+
+        // With neither G nor a pad button down (rebound key), edit straight away.
+        if ((bKey || Buttons) && !(Editing >= 0 && GetFromOffset<UObject*>(_this, (uint32)Editing)))
+        {
+            GPendingEdit = _this;
+            GPendingEditAt = GetTickCount64() + GameOptions::EditHoldMs;
+            GPendingButtons = bKey ? 0 : Buttons;
+            return;
+        }
+    }
 
     return PerformBuildingEditInteractionOG(_this);
 }
@@ -1083,6 +1110,160 @@ static void BeforeEvent(UObject* Object, UFunction* Function, void* Params)
     }
 }
 
+static void EditHoldTick(ULONGLONG Now)
+{
+    if (!GPendingEdit)
+        return;
+
+    XINPUT_STATE Pad{};
+    const bool bHeld = GPendingButtons
+        ? GameOptions::ReadPad(Pad) && (Pad.Gamepad.wButtons & GPendingButtons) == GPendingButtons
+        : (GetAsyncKeyState('G') & 0x8000) != 0;
+
+    if (!bHeld || GPendingEdit != LocalController())
+        GPendingEdit = nullptr;
+    else if (Now >= GPendingEditAt)
+    {
+        auto Controller = GPendingEdit;
+        GPendingEdit = nullptr;
+        PerformBuildingEditInteractionOG(Controller);
+    }
+}
+
+// Clicks once when a build piece is pulled out or switched.
+static void BuildImmediatelyTick()
+{
+    static UClass* LastClass = nullptr;
+    static bool bReleaseNext = false;
+
+    INPUT Input{};
+    Input.type = INPUT_MOUSE;
+
+    if (bReleaseNext)
+    {
+        Input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(1, &Input, sizeof(Input));
+        bReleaseNext = false;
+        return;
+    }
+
+    auto Controller = LocalController();
+    if (GameOptions::bBuilderPro || !GameOptions::bBuildImmediately || !Controller || !InBuildMode(Controller))
+    {
+        LastClass = nullptr;
+        return;
+    }
+
+    const int32 ClassOffset = ReflectedOffset(Controller, "CurrentBuildableClass");
+    auto Preview = (ABuildingPlayerPrimitivePreview*)Controller->BuildPreviewMarker;
+    if (ClassOffset < 0 || !Preview || Preview->bHidden)
+        return;
+
+    UClass* Class = GetFromOffset<UClass*>(Controller, (uint32)ClassOffset);
+    if (!Class || Class == LastClass)
+        return;
+
+    LastClass = Class;
+
+    if (!GameOptions::GameIsForeground() || (GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+        return;
+
+    Input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    SendInput(1, &Input, sizeof(Input));
+    bReleaseNext = true;
+}
+
+static void SendBuildKey(WORD ScanCode)
+{
+    INPUT Input[2]{};
+    for (int i = 0; i < 2; i++)
+    {
+        Input[i].type = INPUT_KEYBOARD;
+        Input[i].ki.wScan = ScanCode;
+        Input[i].ki.dwFlags = KEYEVENTF_SCANCODE | (i ? KEYEVENTF_KEYUP : 0);
+    }
+    SendInput(2, Input, sizeof(INPUT));
+}
+
+static void SendPlaceButton(bool bDown)
+{
+    INPUT Input{};
+    Input.type = INPUT_MOUSE;
+    Input.mi.dwFlags = bDown ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    SendInput(1, &Input, sizeof(Input));
+}
+
+// Builder Pro: RT wall, RB floor, LT stairs, LB roof. First press picks the piece, the next
+// places it (or the same press, with "build immediately"). Needs those pieces bound to Z X C V.
+static void BuilderProTick(ULONGLONG Now)
+{
+    static const WORD Keys[4] = { 0x2C, 0x2D, 0x2E, 0x2F };   // Z X C V
+    static bool bWasDown[4] = {};
+    static int Selected = -1, Placing = -1;
+    static ULONGLONG PlaceAt = 0;
+    static bool bMouseDown = false;
+
+    auto Controller = LocalController();
+    const bool bBuilding = Controller && InBuildMode(Controller);
+    GameOptions::bInBuild = bBuilding;
+
+    XINPUT_STATE Pad{};
+    const bool bPad = GameOptions::ReadPad(Pad);
+    const bool Down[4] = {
+        bPad && Pad.Gamepad.bRightTrigger > 80,
+        bPad && (Pad.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0,
+        bPad && Pad.Gamepad.bLeftTrigger > 80,
+        bPad && (Pad.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0
+    };
+
+    // Only act when the hook is in, or the game would also act on the same buttons.
+    const bool bActive = GameOptions::bBuilderPro && GameOptions::GetPadOG && bBuilding && GameOptions::GameIsForeground();
+
+    if (!bActive)
+    {
+        Selected = Placing = -1;
+    }
+    else
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            if (!Down[i] || bWasDown[i])
+                continue;
+
+            const bool bAlready = Selected == i;
+            if (!bAlready)
+            {
+                if (bMouseDown)
+                {
+                    SendPlaceButton(false);
+                    bMouseDown = false;
+                }
+                SendBuildKey(Keys[i]);
+                Selected = i;
+            }
+
+            Placing = (bAlready || GameOptions::bBuildImmediately) ? i : -1;
+            PlaceAt = Now + (bAlready ? 0 : 50);
+        }
+    }
+
+    for (int i = 0; i < 4; i++)
+        bWasDown[i] = Down[i];
+
+    if (bMouseDown && (Placing < 0 || !Down[Placing]))
+    {
+        SendPlaceButton(false);
+        bMouseDown = false;
+        Placing = -1;
+    }
+    else if (!bMouseDown && Placing >= 0 && Now >= PlaceAt)
+    {
+        // A quick tap still places once: the release follows on the next tick.
+        SendPlaceButton(true);
+        bMouseDown = true;
+    }
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -1105,6 +1286,9 @@ static void GameThreadTick()
     {
         LastTurbo = Now;
         TurboBuildTick(Now);
+        EditHoldTick(Now);
+        BuildImmediatelyTick();
+        BuilderProTick(Now);
     }
 
     if (!GKillFeedBroken && !GNoKillerDeaths.empty() && Now - LastKillFeed >= 250)
@@ -1491,4 +1675,5 @@ void Client::Init()
     InstallGameThreadHook();
 
     CreateThread(0, 0, (LPTHREAD_START_ROUTINE)ClientThread, 0, 0, 0);
+    CreateThread(0, 0, GameOptions::Run, 0, 0, 0);
 }

@@ -134,6 +134,8 @@ static const char* ExportSettings(HWND Owner)
 
     std::ofstream Out(Path, std::ios::trunc);
     Out << "TeamSize " << FConfiguration::TeamSize << '\n'
+        << "SquadFill " << (int)FConfiguration::bSquadFill << '\n'
+        << "BotTeammates " << (int)FConfiguration::bBotTeammates << '\n'
         << "LateGame " << (int)FConfiguration::bLateGame << '\n'
         << "AutoRestart " << (int)Admin::bAutoRestart << '\n'
         << "BotDifficulty " << FConfiguration::BotDifficulty << '\n'
@@ -190,6 +192,8 @@ static const char* ImportSettings(HWND Owner, bool bBeforeMatch)
         const int Team = Get("TeamSize", FConfiguration::TeamSize, 1, 4);
         if (Team == 1 || Team == 2 || Team == 4)
             FConfiguration::TeamSize = Team;
+        FConfiguration::bSquadFill = Get("SquadFill", FConfiguration::bSquadFill, 0, 1) != 0;
+        FConfiguration::bBotTeammates = Get("BotTeammates", FConfiguration::bBotTeammates, 0, 1) != 0;
         FConfiguration::bLateGame = Get("LateGame", FConfiguration::bLateGame, 0, 1) != 0;
     }
 
@@ -509,6 +513,23 @@ void GUI::Init()
                 ImGui::RadioButton("Duo", &FConfiguration::TeamSize, 2);
                 ImGui::SameLine();
                 ImGui::RadioButton("Squad", &FConfiguration::TeamSize, 4);
+
+                bool bFill = FConfiguration::bSquadFill && FConfiguration::TeamSize > 1;
+                if (ImGui::Checkbox("Squad Fill (put real players together)", &bFill))
+                {
+                    FConfiguration::bSquadFill = bFill;
+                    // Fill needs a team to fill, so ticking it in Solo switches to Duo.
+                    if (bFill && FConfiguration::TeamSize == 1)
+                        FConfiguration::TeamSize = 2;
+                }
+
+                bool bMates = FConfiguration::bBotTeammates && FConfiguration::TeamSize > 1;
+                if (ImGui::Checkbox("Bot teammates (fill my empty slots with bots)", &bMates))
+                {
+                    FConfiguration::bBotTeammates = bMates;
+                    if (bMates && FConfiguration::TeamSize == 1)
+                        FConfiguration::TeamSize = 2;
+                }
             }
             else
                 ImGui::Text("Mode: %s", FConfiguration::TeamSize == 4 ? "Squad" : (FConfiguration::TeamSize == 2 ? "Duo" : "Solo"));
@@ -722,7 +743,6 @@ void GUI::Init()
             ImGui::Checkbox("Infinite Materials", &FConfiguration::bInfiniteMats);
             ImGui::Checkbox("Infinite Ammo", &FConfiguration::bInfiniteAmmo);
             ImGui::Checkbox("Keep Inventory", &FConfiguration::bKeepInventory);
-            ImGui::Checkbox("100% Sniper Accuracy", &FConfiguration::bSniperNoSpread);
 
             ImGui::SliderInt("Siphon Amount:", &FConfiguration::SiphonAmount, 0, 200);
             ImGui::SliderInt("Tick Rate:", &FConfiguration::MaxTickRate, 30, 120);

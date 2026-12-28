@@ -100,7 +100,6 @@ struct FConfiguration
 
     static inline auto BotAimMissChance = 0.30f;
 
-    static inline bool bSniperNoSpread = false;   // Misc tab: perfectly accurate snipers
     static inline auto BotAimHitChance = 0.65f;        // 0.3 = sloppy, 0.65 = decent, 0.9 = sweaty
 
     static inline auto BotAimTurnSpeed = 6.0f;         // max degrees the aim turns per tick (30 ticks/s = 180 deg/s)
@@ -163,6 +162,8 @@ struct FConfiguration
     static inline auto bKeepInventory = false;
     static inline auto AutoFillTargetPlayerCount = 50;
     static inline auto BotCount = 49;
+    static inline bool bSquadFill = true;
+    static inline bool bBotTeammates = true;
 
     static inline auto HotDropPoi = "";
 

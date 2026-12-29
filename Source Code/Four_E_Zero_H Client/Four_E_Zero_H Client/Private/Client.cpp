@@ -1316,11 +1316,69 @@ static int DumpHudGuarded(const wchar_t* File)
     }
 }
 
+// The 1.6 HUD: longer health and shield bars. Only the bar's width box changes, so text and icons keep their shape.
+static void LongHealthBarsTick()
+{
+    constexpr float kScale = 503.f / 377.f;     // measured from the two 1080p screenshots
+    static std::map<const UObject*, float> Applied;
+    static const UClass* SizeBoxClass = nullptr;
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        if (!SizeBoxClass)
+        {
+            if (WideObjectName((const UObject*)Object->Class) != L"SizeBox")
+                continue;
+            SizeBoxClass = Object->Class;
+        }
+
+        if (Object->Class != SizeBoxClass || WideObjectName(Object) != L"[Size Box] Bar")
+            continue;
+
+        bool bBar = false, bLocal = false;
+        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
+        {
+            const std::wstring Name = WideObjectName((const UObject*)Outer);
+            bBar |= Name == L"HitPointBarHealth" || Name == L"HitPointBarShield";
+            bLocal |= Name == L"LocalPlayerHitPointInfo";
+        }
+        if (!bBar || !bLocal)
+            continue;
+
+        const int32 Offset = ReflectedOffset((const UObject*)Object, "WidthOverride");
+        auto Function = ((UObject*)Object)->GetFunction("SetWidthOverride");
+        if (Offset < 0 || !Function)
+            continue;
+
+        const float Width = GetFromOffset<float>(Object, (uint32)Offset);
+        auto Found = Applied.find((const UObject*)Object);
+        if (Found != Applied.end() && Found->second == Width)
+            continue;
+
+        // 503 covers a box that had no width of its own yet.
+        float Wanted = Width > 0.f ? Width * kScale : 503.f;
+        ((UObject*)Object)->ProcessEvent((UFunction*)Function, &Wanted);
+        Applied[(const UObject*)Object] = GetFromOffset<float>(Object, (uint32)Offset);
+    }
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
 
     static ULONGLONG LastTurbo = 0, LastKillFeed = 0, LastStorm = 0, LastGliders = 0;
+
+    // The HUD is rebuilt between matches, so look for it again every couple of seconds.
+    static ULONGLONG LastBars = 0;
+    if (Now - LastBars >= 2000)
+    {
+        LastBars = Now;
+        LongHealthBarsTick();
+    }
 
     if (GFaultToReport)
     {

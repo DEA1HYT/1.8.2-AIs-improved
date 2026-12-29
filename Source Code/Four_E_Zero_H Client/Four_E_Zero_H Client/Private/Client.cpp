@@ -1266,12 +1266,22 @@ static void BuilderProTick(ULONGLONG Now)
 }
 
 // Writes the names of the health and shield HUD objects, so the right widgets can be resized.
+// What the game-thread code has managed to do, reported at the top of the HUD list.
+static unsigned long long GTickCount = 0;
+static int GTickStage = 0, GFaultStage = 0, GTickFaults = 0;
+static int GBarsFound = 0;
+static float GBarBefore = -1.f, GBarAfter = -1.f;
+
 // Runs on the F8 window's thread, so it works even if the game-thread tick has stopped.
 static int DumpHudList(const wchar_t* File)
 {
     std::wofstream Out(File, std::ios::trunc);
     if (!Out)
         return -1;
+
+    Out << L"STATUS hook=" << (ProcessEventOG != nullptr) << L" gameThread=" << GGameThreadId.load()
+        << L" ticks=" << GTickCount << L" faults=" << GTickFaults << L" faultStage=" << GFaultStage
+        << L" barsFound=" << GBarsFound << L" widthBefore=" << GBarBefore << L" widthAfter=" << GBarAfter << L"\n";
 
     int Written = 0;
     for (int i = 0; i < TUObjectArray::Num() && Written < 3000; i++)
@@ -1362,6 +1372,9 @@ static void LongHealthBarsTick()
         // 503 covers a box that had no width of its own yet.
         float Wanted = Width > 0.f ? Width * kScale : 503.f;
         ((UObject*)Object)->ProcessEvent((UFunction*)Function, &Wanted);
+        GBarsFound++;
+        GBarBefore = Width;
+        GBarAfter = GetFromOffset<float>(Object, (uint32)Offset);
         Applied[(const UObject*)Object] = GetFromOffset<float>(Object, (uint32)Offset);
     }
 }
@@ -1369,6 +1382,8 @@ static void LongHealthBarsTick()
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
+    GTickCount++;
+    GTickStage = 0;
 
     static ULONGLONG LastTurbo = 0, LastKillFeed = 0, LastStorm = 0, LastGliders = 0;
 
@@ -1377,6 +1392,7 @@ static void GameThreadTick()
     if (Now - LastBars >= 2000)
     {
         LastBars = Now;
+        GTickStage = 1;
         LongHealthBarsTick();
     }
 
@@ -1395,10 +1411,15 @@ static void GameThreadTick()
     if (Now - LastTurbo >= 16)
     {
         LastTurbo = Now;
+        GTickStage = 2;
         TurboBuildTick(Now);
+        GTickStage = 3;
         EditHoldTick(Now);
+        GTickStage = 4;
         BuildImmediatelyTick();
+        GTickStage = 5;
         BuilderProTick(Now);
+        GTickStage = 6;
     }
 
     if (!GKillFeedBroken && !GNoKillerDeaths.empty() && Now - LastKillFeed >= 250)
@@ -1483,6 +1504,8 @@ static void ProcessEventHook(UObject* Object, UFunction* Function, void* Params)
     if (BeforeFault || TickFault)
     {
 
+        GTickFaults++;
+        GFaultStage = TickFault ? GTickStage : -1;
         GFaults++;
         GTurboBroken = true;
         GKillFeedBroken = true;

@@ -1680,7 +1680,7 @@ static void BuildExtrasTick(ULONGLONG Now)
 }
 
 // ---- every gun except snipers is less accurate ----
-static constexpr float kAccuracyKept = 0.35f;   // 65% less accurate: 0.35 of normal, so spread is 1 / 0.35 times wider
+static constexpr float kAccuracyKept = 0.175f;   // 82.5% less accurate than normal (65%, then halved): spread is 1 / 0.175 times wider
 static std::map<float*, float> GSpreadValues;   // every gun's spread values, with what to put back after a steady aim
 
 static void WidenWeaponSpread()
@@ -1735,7 +1735,7 @@ static void WidenWeaponSpread()
     }
 
     if (Changed)
-        TellServer(L"non-sniper accuracy lowered by 65% (" + std::to_wstring(Changed) + L" values).");
+        TellServer(L"non-sniper accuracy lowered by 82.5% (" + std::to_wstring(Changed) + L" values).");
 }
 
 // Looks again for a new pawn (new match or respawn), and until the tables have loaded.

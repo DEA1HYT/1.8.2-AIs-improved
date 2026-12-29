@@ -10,6 +10,8 @@
 #include <cwctype>
 #include <map>
 #include <fstream>
+#include <cmath>
+#include <algorithm>
 #include "../Public/GameOptions.h"
 
 bool bEOREnabled = true;
@@ -1808,6 +1810,17 @@ static void RenameWeaponsTick(ULONGLONG Now)
         FText& Current = GetFromOffset<FText>((const UObject*)Object, (uint32)Offset);
         const std::wstring Shown = TextToWide(Current);
 
+        // The burst rifle is found by its asset name too, whatever the game calls it on screen.
+        if (WideObjectName((const UObject*)Object).find(L"Assault_SemiAuto") != std::wstring::npos)
+        {
+            if (Shown != L"Semi-Auto Rifle")
+            {
+                FText NewText = MakeText(L"Semi-Auto Rifle");
+                memcpy((void*)&Current, (const void*)&NewText, sizeof(FText));
+            }
+            continue;
+        }
+
         for (const auto& [Old, New] : Names)
         {
             if (Shown == Old)
@@ -1884,6 +1897,94 @@ static void WeaponSpreadTick(ULONGLONG Now)
 
     ApplyWeaponSpread();
     SlowScarFireRate();
+}
+
+// ---- rarity colours taken from 1.7.2 ----
+static float LinearFromByte(int Byte)
+{
+    const float C = Byte / 255.f;
+    return C <= 0.04045f ? C / 12.92f : powf((C + 0.055f) / 1.055f, 2.4f);
+}
+
+static void RarityColorsTick(ULONGLONG Now)
+{
+    static ULONGLONG LastScan = 0;
+    if (LastScan && Now - LastScan < 2000)
+        return;
+    LastScan = Now;
+
+    auto Struct = FindStruct("FortRarityItemData");
+    if (!Struct)
+        return;
+
+    const uint32 Offsets[3] = { Struct->GetOffset("Color1"), Struct->GetOffset("Color2"), Struct->GetOffset("Color3") };
+    for (uint32 Offset : Offsets)
+        if (Offset == (uint32)-1 || Offset > 0x70)
+            return;
+
+    // Light (right side), middle, dark (left side), sampled from the reference picture.
+    static const int Palette[5][3] = {
+        { 0xa6b3cb, 0x8c97aa, 0x747d8f },   // common
+        { 0x09ea7a, 0x08c566, 0x06a355 },   // uncommon
+        { 0x1bc2fe, 0x17a5e0, 0x1288c3 },   // rare
+        { 0xc742ff, 0xae39f8, 0x9531f1 },   // epic
+        { 0xffa24a, 0xeb8c40, 0xd77736 },   // legendary
+    };
+
+    constexpr int kEntries = 10, kEntrySize = 0x80;
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"FortRarityData")
+            continue;
+
+        const int32 Collection = ReflectedOffset((const UObject*)Object, "RarityCollection");
+        if (Collection < 0)
+            continue;
+
+        for (int Entry = 0; Entry < kEntries; Entry++)
+        {
+            uint8* Data = (uint8*)(__int64(Object) + Collection + Entry * kEntrySize);
+
+            // Which colour this entry is now decides what it becomes, so the enum's order doesn't matter.
+            const float* Old = (const float*)(Data + Offsets[0]);
+            const float High = (std::max)(Old[0], (std::max)(Old[1], Old[2]));
+            const float Low = (std::min)(Old[0], (std::min)(Old[1], Old[2]));
+            if (High <= 0.f)
+                continue;
+
+            int Which = -1;
+            if ((High - Low) / High < 0.4f)
+                Which = 0;
+            else
+            {
+                float Hue = High == Old[0] ? (Old[1] - Old[2]) / (High - Low)
+                    : High == Old[1] ? 2.f + (Old[2] - Old[0]) / (High - Low)
+                    : 4.f + (Old[0] - Old[1]) / (High - Low);
+                Hue *= 60.f;
+                if (Hue < 0.f)
+                    Hue += 360.f;
+
+                if (Hue >= 5.f && Hue < 60.f) Which = 4;
+                else if (Hue >= 70.f && Hue < 170.f) Which = 1;
+                else if (Hue >= 180.f && Hue < 250.f) Which = 2;
+                else if (Hue >= 250.f && Hue < 320.f) Which = 3;
+            }
+            if (Which < 0)
+                continue;
+
+            for (int Stop = 0; Stop < 3; Stop++)
+            {
+                float* Color = (float*)(Data + Offsets[Stop]);
+                const int Hex = Palette[Which][Stop];
+                Color[0] = LinearFromByte((Hex >> 16) & 0xff);
+                Color[1] = LinearFromByte((Hex >> 8) & 0xff);
+                Color[2] = LinearFromByte(Hex & 0xff);
+                Color[3] = 1.f;
+            }
+        }
+    }
 }
 
 // ---- aim down sights and stand still for a second: the next shot is 100% accurate ----
@@ -1973,6 +2074,67 @@ static int GBarsFound = 0;
 static float GBarBefore = -1.f, GBarAfter = -1.f;
 
 // Runs on the F3 window's thread, so it works even if the game-thread tick has stopped.
+// The item card materials and their parameter names, needed to turn the rarity gradient sideways.
+static void DumpCardMaterials(std::wofstream& Out)
+{
+    static const struct { const char* Array; int Size; int Kind; } Lists[] = {
+        { "ScalarParameterValues", 0x20, 0 },
+        { "VectorParameterValues", 0x28, 1 },
+        { "TextureParameterValues", 0x20, 2 },
+    };
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        if (Class != L"MaterialInstanceDynamic" && Class != L"MaterialInstanceConstant")
+            continue;
+
+        const int32 ParentOffset = ReflectedOffset((const UObject*)Object, "Parent");
+        const UObject* Parent = ParentOffset < 0 ? nullptr : GetFromOffset<UObject*>((const UObject*)Object, (uint32)ParentOffset);
+
+        const std::wstring Name = WideObjectName((const UObject*)Object);
+        const std::wstring ParentName = Parent ? WideObjectName(Parent) : L"";
+        if ((Name + ParentName).find(L"Card") == std::wstring::npos)
+            continue;
+
+        Out << L"MATERIAL " << Name << L" parent=" << ParentName << L"\n";
+
+        for (const auto& List : Lists)
+        {
+            const int32 Offset = ReflectedOffset((const UObject*)Object, List.Array);
+            if (Offset < 0)
+                continue;
+
+            uint8* Data = *(uint8**)(__int64(Object) + Offset);
+            const int32 Num = *(int32*)(__int64(Object) + Offset + 8);
+
+            for (int n = 0; Data && n < Num && n < 64; n++)
+            {
+                uint8* Entry = Data + n * List.Size;
+                auto Parameter = ((FName*)Entry)->ToString();
+                Out << L"    " << Parameter.c_str();
+
+                if (List.Kind == 0)
+                    Out << L"=" << *(float*)(Entry + 8);
+                else if (List.Kind == 1)
+                {
+                    const float* C = (const float*)(Entry + 8);
+                    Out << L"=(" << C[0] << L"," << C[1] << L"," << C[2] << L"," << C[3] << L")";
+                }
+                else if (const UObject* Texture = *(UObject**)(Entry + 8))
+                    Out << L"=" << WideObjectName(Texture);
+
+                Out << L"\n";
+            }
+        }
+        Out.flush();
+    }
+}
+
 static int DumpHudList(const wchar_t* File)
 {
     std::wofstream Out(File, std::ios::trunc);
@@ -1982,6 +2144,8 @@ static int DumpHudList(const wchar_t* File)
     Out << L"STATUS hook=" << (ProcessEventOG != nullptr) << L" gameThread=" << GGameThreadId.load()
         << L" ticks=" << GTickCount << L" faults=" << GTickFaults << L" faultStage=" << GFaultStage
         << L" barsFound=" << GBarsFound << L" widthBefore=" << GBarBefore << L" widthAfter=" << GBarAfter << L"\n";
+
+    DumpCardMaterials(Out);
 
     int Written = 0;
     for (int i = 0; i < TUObjectArray::Num() && Written < 3000; i++)
@@ -2495,6 +2659,7 @@ static void GameThreadTick()
         BuildExtrasTick(Now);
         WeaponSpreadTick(Now);
         RenameWeaponsTick(Now);
+        RarityColorsTick(Now);
         AimAccuracyTick(Now);
         GTickStage = 6;
     }

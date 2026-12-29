@@ -18,6 +18,8 @@ namespace GameOptions
     inline std::atomic<bool> bSprintByDefault{ false };
     inline std::atomic<int> EditHoldMs{ 0 };
     inline std::atomic<bool> bBuilderPro{ false };
+    inline HWND Menu = nullptr;
+
     // Set by Client.cpp. Writes the list to the file and returns how many lines, or -1 if it failed.
     inline int (*DumpHud)(const wchar_t* Path) = nullptr;
 
@@ -75,7 +77,6 @@ namespace GameOptions
     }
 
     inline constexpr int HoldChoices[] = { 0, 100, 200, 300, 500 };
-    inline HWND Menu = nullptr;
 
     inline bool GameIsForeground()
     {

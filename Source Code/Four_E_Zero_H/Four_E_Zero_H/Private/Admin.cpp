@@ -10,10 +10,93 @@
 #include "../../FortniteGame/Public/FortPlayerPawnAthena.h"
 #include "../../FortniteGame/Public/FortInventory.h"
 #include <mutex>
+#include <set>
+#include <string>
 #include <thread>
 
 namespace
 {
+    // Slurp juice: 2 every 0.5 s instead of 1 every 1 s, for the same total.
+    void TuneSlurpJuice()
+    {
+        static std::set<const UObject*> Done;
+        static ULONGLONG NextLook = 0;
+
+        const ULONGLONG Now = GetTickCount64();
+        if (Now < NextLook)
+            return;
+        NextLook = Now + 2000;   // the effect loads with the item, so keep looking
+
+        auto Scalable = FindStruct("ScalableFloat");
+        auto Modifier = FindStruct("GameplayModifierInfo");
+        auto Magnitude = FindStruct("GameplayEffectModifierMagnitude");
+        if (!Scalable || !Modifier || !Magnitude)
+            return;
+
+        const uint32 ValueAt = Scalable->GetOffset("Value");
+        const uint32 CurveAt = Scalable->GetOffset("Curve");
+        const uint32 ModifierMagnitudeAt = Modifier->GetOffset("ModifierMagnitude");
+        const uint32 ScalableAt = Magnitude->GetOffset("ScalableFloatMagnitude");
+        const int32 ModifierSize = Modifier->GetPropertiesSize();
+        if (ValueAt == (uint32)-1 || CurveAt == (uint32)-1 || ModifierMagnitudeAt == (uint32)-1 || ScalableAt == (uint32)-1)
+            return;
+
+        for (int i = 0; i < TUObjectArray::Num(); i++)
+        {
+            auto Object = TUObjectArray::GetObjectByIndex(i);
+            if (!Object || !Object->Class || !(Object->ObjectFlags & 0x10) || Done.count(Object))
+                continue;   // class defaults only
+
+            const auto ClassName = Object->Class->Name.ToString();
+            const std::string Name(ClassName.c_str());
+            if (Name.rfind("GE_", 0) != 0 || (Name.find("PurpleStuff") == std::string::npos && Name.find("Slurp") == std::string::npos))
+                continue;
+
+            Done.insert(Object);
+
+            const uint32 PeriodAt = Object->GetOffset("Period");
+            const uint32 ModifiersAt = Object->GetOffset("Modifiers");
+            const uint32 DurationAt = Object->GetOffset("DurationMagnitude");
+            if (PeriodAt == (uint32)-1 || ModifiersAt == (uint32)-1)
+                continue;
+
+            uint8* Base = (uint8*)Object;
+            float& Period = *(float*)(Base + PeriodAt + ValueAt);
+            uint8* Modifiers = *(uint8**)(Base + ModifiersAt);
+            const int32 Count = *(int32*)(Base + ModifiersAt + 8);
+            if (Period <= 0.f || !Modifiers || Count <= 0 || Count > 16)
+            {
+                BotAI::Note(("[SLURP] " + Name + ": not a simple repeating heal, left alone.").c_str());
+                continue;
+            }
+
+            // A value driven by a curve table is a multiplier on the curve, so scale it instead of replacing it.
+            auto Set = [&](float& Value, const uint8* Struct, float Wanted, float Scale)
+            {
+                Value = *(void* const*)(Struct + CurveAt) ? Value * Scale : Wanted;
+            };
+
+            const float OldPeriod = Period;
+            float OldAmount = 0.f;
+            for (int m = 0; m < Count; m++)
+            {
+                uint8* Struct = Modifiers + m * ModifierSize + ModifierMagnitudeAt + ScalableAt;
+                float& Amount = *(float*)(Struct + ValueAt);
+                if (Amount <= 0.f)
+                    continue;
+                OldAmount = Amount;
+                Set(Amount, Struct, 2.f, 2.f);
+            }
+            Set(Period, Base + PeriodAt, 0.5f, 0.5f);
+
+            // Four times as fast, so a quarter as long keeps the total the same.
+            if (DurationAt != (uint32)-1)
+                *(float*)(Base + DurationAt + ScalableAt + ValueAt) *= 0.25f;
+
+            BotAI::Note(("[SLURP] " + Name + ": was " + std::to_string(OldAmount) + " every " + std::to_string(OldPeriod) + " s, now sped up.").c_str());
+        }
+    }
+
     std::mutex Lock;
     std::vector<std::function<void()>> Queue;
     Admin::FSnapshot Latest;
@@ -272,6 +355,8 @@ namespace Admin
         }
         for (auto& Job : Work)
             Job();
+
+        TuneSlurpJuice();
 
         static ULONGLONG NextRefresh = 0;
         const ULONGLONG Now = GetTickCount64();

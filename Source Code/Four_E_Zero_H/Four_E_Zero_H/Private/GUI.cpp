@@ -722,12 +722,12 @@ void GUI::Init()
         {
             static const char* Names[6] = { "Stupid", "Bad", "Normal", "Ok", "Pro", "Extreme" };
             static const char* About[6] = {
-                "Very slow to react, can barely aim, never builds.",
-                "Slow and inaccurate, never builds.",
-                "Ramp rushes, strafes and skybases.",
-                "Sharper aim, rushes more often.",
-                "Fast, accurate, builds quickly.",
-                "Near-instant reactions and almost never misses."
+                "Very slow to react, barely aims, jogs, never builds.",
+                "Slow and inaccurate, jogs, never builds.",
+                "Sprints, rarely builds, one ramp at most, no skybases.",
+                "Sharper aim, builds sometimes, up to two ramps.",
+                "Fast and accurate, builds often, up to four ramps and skybases.",
+                "Near-instant reactions, almost never misses, builds nearly every fight."
             };
 
             if (ImGui::SliderInt("Skill", &FConfiguration::BotDifficulty, 0, 5, Names[FConfiguration::BotDifficulty], ImGuiSliderFlags_NoInput))

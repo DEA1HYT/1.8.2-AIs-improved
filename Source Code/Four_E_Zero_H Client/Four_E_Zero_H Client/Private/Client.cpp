@@ -2143,7 +2143,7 @@ static int DumpHudList(const wchar_t* File)
     if (!Out)
         return -1;
 
-    Out << L"STATUS hook=" << (ProcessEventOG != nullptr) << L" gameThread=" << GGameThreadId.load()
+    Out << L"STATUS build=hud3 hook=" << (ProcessEventOG != nullptr) << L" gameThread=" << GGameThreadId.load()
         << L" ticks=" << GTickCount << L" faults=" << GTickFaults << L" faultStage=" << GFaultStage
         << L" barsFound=" << GBarsFound << L" widthBefore=" << GBarBefore << L" widthAfter=" << GBarAfter << L"\n";
 

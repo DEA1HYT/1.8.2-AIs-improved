@@ -33,6 +33,20 @@ namespace GameOptions
 
     inline int (*DumpAim)(const wchar_t* Path) = nullptr;
 
+    inline int (*DumpLayout)(const wchar_t* Path) = nullptr;
+
+    inline void RunLayoutDump()
+    {
+        wchar_t Desktop[MAX_PATH] = L".";
+        SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, Desktop);
+        const std::wstring Path = std::wstring(Desktop) + L"\\FourEZeroH_layout.txt";
+
+        const int Lines = DumpLayout ? DumpLayout(Path.c_str()) : -1;
+        const std::wstring Text = Lines < 0 ? L"The list could not be written to:\n" + Path
+            : L"Wrote " + std::to_wstring(Lines) + L" lines to:\n" + Path;
+        MessageBoxW(Menu, Text.c_str(), L"Controller layout list", MB_OK | MB_TOPMOST);
+    }
+
     inline void RunAimDump()
     {
         wchar_t Desktop[MAX_PATH] = L".";
@@ -61,6 +75,12 @@ namespace GameOptions
     inline std::atomic<ULONGLONG> TapUntil{ 0 };     // a short edit-button press is handed back to the game
     inline std::atomic<WORD> TapButton{ 0 };
 
+    // Which device the player touched last. No keyboard or mouse input is faked while it is the controller,
+    // because that makes the game switch over to keyboard and mouse.
+    inline std::atomic<bool> bPadActive{ false };
+    inline std::atomic<int> Sprinting{ -1 };          // 1 yes, 0 no, -1 unknown; written by the game thread
+    inline std::atomic<ULONGLONG> FireUntil{ 0 };     // build immediately on controller: a short RT press
+
     // The game's XInputGetState, once hooked.
     using FGetPad = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
     inline FGetPad GetPadOG = nullptr;
@@ -80,6 +100,13 @@ namespace GameOptions
         return bHide;
     }
 
+    inline bool GameIsForegroundNow()
+    {
+        DWORD Pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &Pid);
+        return Pid == GetCurrentProcessId();
+    }
+
     // Our controller layout: the game never sees the controls that we act on ourselves.
     inline DWORD WINAPI GetPadHook(DWORD User, XINPUT_STATE* Pad)
     {
@@ -88,19 +115,39 @@ namespace GameOptions
             return Result;
 
         auto& Game = Pad->Gamepad;
-        static bool bLT = false, bRT = false, bLB = false, bRB = false, bEdit = false;
+
+        // Controller auto run: hold L3, and press it again if the sprint has dropped.
+        const bool bRun = bAutoRun && bPadActive && Game.sThumbLY > 24000 &&
+                          Game.bLeftTrigger < 30 && Game.bRightTrigger < 30 && GameIsForegroundNow();
+        static bool bLT = false, bRT = false, bLB = false, bRB = false, bEdit = false, bDL = false;
         const bool bBuild = bBuilderPro && bInBuild;
 
-        if (Hide(bBuild, Game.bLeftTrigger > 0, bLT)) Game.bLeftTrigger = 0;
+        // While building, LT never switches material.
+        if (Hide(bInBuild, Game.bLeftTrigger > 0, bLT)) Game.bLeftTrigger = 0;
         if (Hide(bBuild, Game.bRightTrigger > 0, bRT)) Game.bRightTrigger = 0;
         if (Hide(bBuild, (Game.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, bLB)) Game.wButtons &= ~XINPUT_GAMEPAD_LEFT_SHOULDER;
         if (Hide(bBuild, (Game.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, bRB)) Game.wButtons &= ~XINPUT_GAMEPAD_RIGHT_SHOULDER;
+
+        // D-pad left switches material instead: the game is told LT was pressed.
+        // Builder Pro does its own switching in BuildExtrasTick.
+        const bool bLeft = (Game.wButtons & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
+        if (!bBuilderPro && Hide(bInBuild, bLeft, bDL))
+        {
+            Game.wButtons &= ~XINPUT_GAMEPAD_DPAD_LEFT;
+            if (bInBuild && bLeft)
+                Game.bLeftTrigger = 255;
+        }
 
         const WORD Edit = EditButtons[EditButton];
         if (Hide(bOwnEdit, (Game.wButtons & Edit) != 0, bEdit)) Game.wButtons &= ~Edit;
 
         if (GetTickCount64() < TapUntil)
             Game.wButtons |= TapButton;
+
+        if (bRun && !(Sprinting == 0 && GetTickCount64() % 600 < 100))
+            Game.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
+        if (GetTickCount64() < FireUntil)
+            Game.bRightTrigger = 255;
 
         return Result;
     }
@@ -171,21 +218,41 @@ namespace GameOptions
         Write(L"AutoMaterial", bAutoMaterial);
     }
 
-    // Sprinting is done by holding Left Shift for the player.
+    inline void DeviceTick()
+    {
+        if (!GameIsForeground())
+            return;
+
+        XINPUT_STATE Pad{};
+        if (ReadPad(Pad))
+        {
+            auto& P = Pad.Gamepad;
+            auto Moved = [](SHORT Value) { return Value > 12000 || Value < -12000; };   // ignores stick drift
+            if (P.wButtons || P.bLeftTrigger > 30 || P.bRightTrigger > 30 ||
+                Moved(P.sThumbLX) || Moved(P.sThumbLY) || Moved(P.sThumbRX) || Moved(P.sThumbRY))
+            {
+                bPadActive = true;
+                return;
+            }
+        }
+
+        // Mouse buttons and keys. Stops before the codes Windows uses for controller buttons.
+        for (int Key = 1; Key < 0xC3; Key++)
+            if (GetAsyncKeyState(Key) & 0x8000)
+            {
+                bPadActive = false;
+                return;
+            }
+    }
+
+    // Sprinting on keyboard is done by holding Left Shift for the player.
     inline void SprintTick()
     {
         static bool bHolding = false;
         bool bWant = false;
 
-        if (GameIsForeground())
-        {
-            if (bSprintByDefault && (GetAsyncKeyState('W') & 0x8000))
-                bWant = true;
-
-            XINPUT_STATE Pad{};
-            if (bAutoRun && ReadPad(Pad) && Pad.Gamepad.sThumbLY > 24000)
-                bWant = true;
-        }
+        if (GameIsForeground() && !bPadActive && bSprintByDefault && (GetAsyncKeyState('W') & 0x8000))
+            bWant = true;
 
         if (bWant == bHolding)
             return;
@@ -237,6 +304,7 @@ namespace GameOptions
             else if (Id == 5) bBuilderPro = Checked();
             else if (Id == 6) RunHudDump();
             else if (Id == 8) RunAimDump();
+            else if (Id == 10) RunLayoutDump();
             else if (Id == 9) bAutoMaterial = Checked();
             else if (Id == 7 && HIWORD(WParam) == CBN_SELCHANGE)
             {
@@ -273,7 +341,7 @@ namespace GameOptions
         RegisterClassW(&Class);
 
         Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F3)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 400, nullptr, nullptr, Class.hInstance, nullptr);
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 440, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -305,6 +373,7 @@ namespace GameOptions
 
         Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 270, 28, 6);
         Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 306, 28, 8);
+        Add(L"BUTTON", L"List controller layout parts", BS_PUSHBUTTON, 342, 28, 10);
 
         HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 180, 160, 4);
         int Selected = 0;
@@ -338,6 +407,7 @@ namespace GameOptions
             bWasDown = bDown;
 
             HookPad();
+            DeviceTick();
             SprintTick();
             Sleep(16);
         }

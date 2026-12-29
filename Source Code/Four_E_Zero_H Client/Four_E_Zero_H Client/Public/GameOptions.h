@@ -1,5 +1,5 @@
 #pragma once
-// F8 options window. Everything here runs on its own thread and never touches game objects;
+// F3 options window. Everything here runs on its own thread and never touches game objects;
 // the two options that need the game (build immediately, edit hold) are applied in Client.cpp.
 #include <atomic>
 #include <string>
@@ -18,6 +18,7 @@ namespace GameOptions
     inline std::atomic<bool> bSprintByDefault{ false };
     inline std::atomic<int> EditHoldMs{ 0 };
     inline std::atomic<bool> bBuilderPro{ false };
+    inline std::atomic<bool> bAutoMaterial{ false };
     inline std::atomic<int> EditButton{ 0 };         // index into EditButtons
     inline HWND Menu = nullptr;
 
@@ -149,6 +150,7 @@ namespace GameOptions
         bSprintByDefault = Read(L"SprintByDefault") != 0;
         EditHoldMs = Read(L"EditHoldMs");
         bBuilderPro = Read(L"BuilderPro") != 0;
+        bAutoMaterial = Read(L"AutoMaterial") != 0;
         const int Button = Read(L"EditButton");
         EditButton = (Button >= 0 && Button < EditButtonCount) ? Button : 0;
     }
@@ -166,6 +168,7 @@ namespace GameOptions
         Write(L"EditHoldMs", EditHoldMs);
         Write(L"BuilderPro", bBuilderPro);
         Write(L"EditButton", EditButton);
+        Write(L"AutoMaterial", bAutoMaterial);
     }
 
     // Sprinting is done by holding Left Shift for the player.
@@ -234,6 +237,7 @@ namespace GameOptions
             else if (Id == 5) bBuilderPro = Checked();
             else if (Id == 6) RunHudDump();
             else if (Id == 8) RunAimDump();
+            else if (Id == 9) bAutoMaterial = Checked();
             else if (Id == 7 && HIWORD(WParam) == CBN_SELCHANGE)
             {
                 const auto Picked = SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
@@ -268,8 +272,8 @@ namespace GameOptions
         Class.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
         RegisterClassW(&Class);
 
-        Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F8)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 370, nullptr, nullptr, Class.hInstance, nullptr);
+        Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F3)",
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 400, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -290,18 +294,19 @@ namespace GameOptions
         Box(L"Controller auto run", 40, 2, bAutoRun);
         Box(L"Sprint by default", 68, 3, bSprintByDefault);
         Box(L"Builder Pro (controller)", 96, 5, bBuilderPro);
-        Add(L"STATIC", L"Edit hold time", 0, 132, 18, 0);
+        Box(L"Auto material change", 124, 9, bAutoMaterial);
+        Add(L"STATIC", L"Edit hold time", 0, 160, 18, 0);
 
-        Add(L"STATIC", L"Controller edit button (with hold time)", 0, 184, 18, 0);
-        HWND Buttons = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 204, 200, 7);
+        Add(L"STATIC", L"Controller edit button (with hold time)", 0, 212, 18, 0);
+        HWND Buttons = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 232, 200, 7);
         for (int i = 0; i < EditButtonCount; i++)
             SendMessageW(Buttons, CB_ADDSTRING, 0, (LPARAM)EditButtonNames[i]);
         SendMessageW(Buttons, CB_SETCURSEL, EditButton, 0);
 
-        Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 242, 28, 6);
-        Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 278, 28, 8);
+        Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 270, 28, 6);
+        Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 306, 28, 8);
 
-        HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 152, 160, 4);
+        HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 180, 160, 4);
         int Selected = 0;
         for (int i = 0; i < 5; i++)
         {
@@ -322,7 +327,7 @@ namespace GameOptions
                 DispatchMessageW(&Message);
             }
 
-            const bool bDown = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+            const bool bDown = (GetAsyncKeyState(VK_F3) & 0x8000) != 0;
             if (bDown && !bWasDown)
             {
                 if (IsWindowVisible(Menu))

@@ -1679,19 +1679,162 @@ static void BuildExtrasTick(ULONGLONG Now)
     }
 }
 
-// ---- every gun except snipers is less accurate ----
-static constexpr float kAccuracyKept = 0.175f;   // 82.5% less accurate than normal (65%, then halved): spread is 1 / 0.175 times wider
+// ---- every gun except snipers is 65% less accurate, switched by the server's Misc tab ----
+static constexpr float kAccuracyKept = 0.35f;   // spread (and so the crosshair) is 1 / 0.35 = 2.86 times wider
 static std::map<float*, float> GSpreadValues;   // every gun's spread values, with what to put back after a steady aim
+static bool GWideSpread = true;                 // the server's setting
+static bool GPerfectAim = false;                // spread is zeroed for a steady aim right now
 
-static void WidenWeaponSpread()
+// The same way as the sniper button: write the gun tables, and put the old numbers back when switched off.
+static void ApplyWeaponSpread()
 {
-    static std::map<float*, float> Widened;   // every value we changed, with what we set it to
+    static std::map<float*, std::pair<float, float>> Values;   // value -> { normal, what we wrote }
+    static std::map<const void*, bool> TableClass;
+    static int LastState = -1;
+
+    if (GPerfectAim)
+        return;   // the values are zeroed just now, try again shortly
 
     auto Struct = FindStruct("FortRangedWeaponStats");
     if (!Struct)
         return;
 
     const uint32 Offsets[2] = { Struct->GetOffset("Spread"), Struct->GetOffset("SpreadDownsights") };
+    int Changed = 0;
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        auto Known = TableClass.find(Object->Class);
+        if (Known == TableClass.end())
+        {
+            const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+            Known = TableClass.emplace(Object->Class, Class == L"DataTable" || Class == L"CompositeDataTable").first;
+        }
+
+        if (!Known->second || WideObjectName(Object).find(L"RangedWeapons") == std::wstring::npos)
+            continue;
+
+        auto& Rows = *(TMap<FName, uint8*>*)(__int64(Object) + 0x30);
+        Rows.Search([&](FName& Key, uint8* Row)
+        {
+            const auto Name = Key.ToString();
+            if (!Row)
+                return false;
+
+            for (uint32 Offset : Offsets)
+                if (Offset != (uint32)-1 && Offset <= 0x1000)
+                    GSpreadValues.emplace((float*)(Row + Offset), 0.f);
+
+            // Only Spread is widened: SpreadDownsights multiplies it, so aiming is widened by the same amount.
+            if (Offsets[0] != (uint32)-1 && Offsets[0] <= 0x1000 && std::string(Name.c_str()).find("Sniper") == std::string::npos)
+            {
+                float* Value = (float*)(Row + Offsets[0]);
+                auto Done = Values.find(Value);
+                const float Normal = (Done != Values.end() && Done->second.second == *Value) ? Done->second.first : *Value;
+                const float Target = GWideSpread ? Normal / kAccuracyKept : Normal;
+
+                if (*Value != Target)
+                {
+                    *Value = Target;
+                    Changed++;
+                }
+                Values[Value] = { Normal, Target };
+            }
+            return false;   // keep going through every row
+        });
+    }
+
+    if (Changed || (LastState != (int)GWideSpread && !Values.empty()))
+    {
+        LastState = (int)GWideSpread;
+        TellServer(std::wstring(L"non-sniper accuracy ") + (GWideSpread ? L"lowered by 65%" : L"back to normal") + L" (" +
+            std::to_wstring(Changed) + L" values changed).");
+    }
+}
+
+static bool HandleWideSpreadMessage(void* Params)
+{
+    const wchar_t* Text = *(const wchar_t**)Params;
+    const int32 Length = *(const int32*)((uint8*)Params + 8);
+
+    if (!Text || Length < 17 || wcsncmp(Text, L"E0H_WIDESPREAD ", 15) != 0)
+        return false;
+
+    GWideSpread = Text[15] == L'1';   // applied by the tick below
+    return true;
+}
+
+// ---- new weapon names ----
+static void RenameWeaponsTick(ULONGLONG Now)
+{
+    static ULONGLONG LastScan = 0;
+    static std::map<const void*, bool> WeaponClass;   // class -> is it a ranged weapon item
+
+    // Weapons load as they appear, so keep looking.
+    if (LastScan && Now - LastScan < 3000)
+        return;
+    LastScan = Now;
+
+    static const std::pair<const wchar_t*, const wchar_t*> Names[] = {
+        { L"Burst Assault Rifle",    L"Semi-Auto Rifle" },
+        { L"Tactical Shotgun",       L"Semi-Auto Shotgun" },
+        { L"Semi-Auto Sniper Rifle", L"Semi-Automatic Sniper Rifle" },
+        { L"Pistol",                 L"Semi-Auto Handgun" },
+    };
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        auto Known = WeaponClass.find(Object->Class);
+        if (Known == WeaponClass.end())
+            Known = WeaponClass.emplace(Object->Class,
+                WideObjectName((const UObject*)Object->Class) == L"FortWeaponRangedItemDefinition").first;
+        if (!Known->second)
+            continue;
+
+        int32 Offset = ReflectedOffset((const UObject*)Object, "DisplayName");
+        if (Offset < 0)
+            Offset = ReflectedOffset((const UObject*)Object, "ItemName");
+        if (Offset < 0)
+            continue;
+
+        FText& Current = GetFromOffset<FText>((const UObject*)Object, (uint32)Offset);
+        const std::wstring Shown = TextToWide(Current);
+
+        for (const auto& [Old, New] : Names)
+        {
+            if (Shown == Old)
+            {
+                FText NewText = MakeText(New);
+                memcpy((void*)&Current, (const void*)&NewText, sizeof(FText));
+                break;
+            }
+        }
+    }
+}
+
+// ---- epic and legendary assault rifles shoot slightly slower ----
+static constexpr float kScarFireRateKept = 0.9f;   // 10% slower
+
+static void SlowScarFireRate()
+{
+    static std::map<float*, float> Slowed;   // every value we changed, with what we set it to
+
+    auto Struct = FindStruct("FortRangedWeaponStats");
+    if (!Struct)
+        return;
+
+    const uint32 Offset = Struct->GetOffset("FiringRate");
+    if (Offset == (uint32)-1 || Offset > 0x1000)
+        return;
+
     int Changed = 0;
 
     for (int i = 0; i < TUObjectArray::Num(); i++)
@@ -1711,22 +1854,14 @@ static void WidenWeaponSpread()
         Rows.Search([&](FName& Key, uint8* Row)
         {
             const auto Name = Key.ToString();
-            if (!Row)
-                return false;
-
-            for (uint32 Offset : Offsets)
-                if (Offset != (uint32)-1 && Offset <= 0x1000)
-                    GSpreadValues.emplace((float*)(Row + Offset), 0.f);
-
-            // Only Spread is widened: SpreadDownsights multiplies it, so aiming is widened by the same amount.
-            if (Offsets[0] != (uint32)-1 && Offsets[0] <= 0x1000 && std::string(Name.c_str()).find("Sniper") == std::string::npos)
+            if (Row && std::string(Name.c_str()).find("Assault_AutoHigh_Athena") != std::string::npos)
             {
-                float* Value = (float*)(Row + Offsets[0]);
-                auto Done = Widened.find(Value);
-                if (*Value > 0.f && !(Done != Widened.end() && Done->second == *Value))
+                float* Value = (float*)(Row + Offset);
+                auto Done = Slowed.find(Value);
+                if (*Value > 0.f && !(Done != Slowed.end() && Done->second == *Value))
                 {
-                    *Value /= kAccuracyKept;
-                    Widened[Value] = *Value;
+                    *Value *= kScarFireRateKept;
+                    Slowed[Value] = *Value;
                     Changed++;
                 }
             }
@@ -1735,30 +1870,20 @@ static void WidenWeaponSpread()
     }
 
     if (Changed)
-        TellServer(L"non-sniper accuracy lowered by 82.5% (" + std::to_wstring(Changed) + L" values).");
+        TellServer(L"epic/legendary AR fire rate lowered by 10% (" + std::to_wstring(Changed) + L" values).");
 }
 
-// Looks again for a new pawn (new match or respawn), and until the tables have loaded.
+// Re-applied all match, so guns whose tables load late get it too.
 static void WeaponSpreadTick(ULONGLONG Now)
 {
-    static const void* LastPawn = nullptr;
-    static ULONGLONG LateCheckAt = 0;
+    static ULONGLONG LastApply = 0;
 
-    auto Controller = LocalController();
-    const int32 PawnOffset = Controller ? ReflectedOffset(Controller, "Pawn") : -1;
-    const void* Pawn = PawnOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)PawnOffset) : nullptr;
+    if (Now - LastApply < 3000 || !LocalController())
+        return;
+    LastApply = Now;
 
-    if (Pawn && Pawn != LastPawn)
-    {
-        LastPawn = Pawn;
-        LateCheckAt = Now + 5000;
-        WidenWeaponSpread();
-    }
-    else if (LateCheckAt && Now >= LateCheckAt)
-    {
-        LateCheckAt = 0;
-        WidenWeaponSpread();
-    }
+    ApplyWeaponSpread();
+    SlowScarFireRate();
 }
 
 // ---- aim down sights and stand still for a second: the next shot is 100% accurate ----
@@ -1768,6 +1893,7 @@ static void SetPerfectAim(bool bPerfect)
     if (bPerfect == bApplied)
         return;
     bApplied = bPerfect;
+    GPerfectAim = bPerfect;
 
     for (auto& Entry : GSpreadValues)
     {
@@ -1872,7 +1998,8 @@ static int DumpHudList(const wchar_t* File)
         for (auto& Ch : Lower)
             Ch = (wchar_t)towlower(Ch);
         if (Lower.find(L"health") == std::wstring::npos && Lower.find(L"shield") == std::wstring::npos &&
-            Lower.find(L"teammember") == std::wstring::npos)
+            Lower.find(L"teammember") == std::wstring::npos && Lower.find(L"itemcard") == std::wstring::npos &&
+            Lower.find(L"quickbarslot") == std::wstring::npos && Lower.find(L"gradient") == std::wstring::npos)
             continue;
 
         const std::wstring Class = WideObjectName((const UObject*)Object->Class);
@@ -1883,6 +2010,21 @@ static int DumpHudList(const wchar_t* File)
             continue;
 
         Out << Class << L"  " << Path << L"\n";
+
+        // For the rarity backgrounds: which material or texture each picture on an item slot draws.
+        if (Class == L"Image" || Class == L"CommonImage")
+        {
+            static auto Brush = FindStruct("SlateBrush");
+            const int32 BrushOffset = ReflectedOffset((const UObject*)Object, "Brush");
+            const uint32 Resource = Brush ? Brush->GetOffset("ResourceObject") : (uint32)-1;
+
+            if (BrushOffset >= 0 && Resource != (uint32)-1)
+            {
+                const UObject* Drawn = GetFromOffset<UObject*>((const UObject*)Object, (uint32)BrushOffset + Resource);
+                if (Drawn && Drawn->Class)
+                    Out << L"    draws=" << WideObjectName((const UObject*)Drawn->Class) << L" " << WideObjectName(Drawn) << L"\n";
+            }
+        }
 
         if (Lower.find(L"hitpointbar") != std::wstring::npos)
         {
@@ -2352,6 +2494,7 @@ static void GameThreadTick()
         AutoMaterialTick(Now);
         BuildExtrasTick(Now);
         WeaponSpreadTick(Now);
+        RenameWeaponsTick(Now);
         AimAccuracyTick(Now);
         GTickStage = 6;
     }
@@ -2418,7 +2561,7 @@ static void ProcessEventHook(UObject* Object, UFunction* Function, void* Params)
     if (Params && Function->Name.ComparisonIndex == GNameClientMessage.ComparisonIndex)
     {
         GInOurCode++;
-        const bool bOurs = HandleSpreadMessage(Params);
+        const bool bOurs = HandleSpreadMessage(Params) || HandleWideSpreadMessage(Params);
         GInOurCode--;
 
         if (bOurs)

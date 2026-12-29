@@ -165,6 +165,7 @@ struct FConfiguration
     static inline bool bSquadFill = true;
     static inline bool bBotTeammates = true;
     static inline bool bSniperNoSpread = false;
+    static inline bool bGunsLessAccurate = true;   // 65% less accurate, snipers not included
 
     static inline auto HotDropPoi = "";
 

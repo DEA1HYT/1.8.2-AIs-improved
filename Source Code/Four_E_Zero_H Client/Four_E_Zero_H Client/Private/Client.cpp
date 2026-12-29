@@ -9,6 +9,7 @@
 #include <vector>
 #include <cwctype>
 #include <map>
+#include <fstream>
 #include "../Public/GameOptions.h"
 
 bool bEOREnabled = true;
@@ -1264,6 +1265,45 @@ static void BuilderProTick(ULONGLONG Now)
     }
 }
 
+// Writes the names of the health and shield HUD objects, so the right widgets can be resized.
+static void DumpHudTick()
+{
+    if (!GameOptions::bDumpHud.exchange(false))
+        return;
+
+    wchar_t Folder[MAX_PATH] = L".";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", Folder, MAX_PATH);
+    std::wofstream Out(std::wstring(Folder) + L"\\FourEZeroH_hud.txt", std::ios::trunc);
+
+    int Written = 0;
+    for (int i = 0; i < TUObjectArray::Num() && Written < 3000; i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        std::wstring Path = WideObjectName(Object);
+        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
+            Path = WideObjectName((const UObject*)Outer) + L"." + Path;
+
+        std::wstring Lower = Path;
+        for (auto& Ch : Lower)
+            Ch = (wchar_t)towlower(Ch);
+        if (Lower.find(L"health") == std::wstring::npos && Lower.find(L"shield") == std::wstring::npos)
+            continue;
+
+        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        bool bWidget = false;
+        for (const wchar_t* Part : { L"Box", L"Image", L"Bar", L"Widget", L"Panel", L"Slot", L"Overlay", L"_C" })
+            bWidget |= Class.find(Part) != std::wstring::npos;
+        if (!bWidget)
+            continue;
+
+        Out << Class << L"  " << Path << L"\n";
+        Written++;
+    }
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -1289,6 +1329,7 @@ static void GameThreadTick()
         EditHoldTick(Now);
         BuildImmediatelyTick();
         BuilderProTick(Now);
+        DumpHudTick();
     }
 
     if (!GKillFeedBroken && !GNoKillerDeaths.empty() && Now - LastKillFeed >= 250)

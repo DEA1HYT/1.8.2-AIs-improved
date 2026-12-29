@@ -134,4 +134,10 @@ namespace BotAI
                                          AFortPlayerPawnAthena* KillerPawn, AActor* DamageCauser);
 
     void LogFromClient(AFortPlayerControllerAthena* Controller, const char* Text);
+
+    // Sets a pawn's shield even where the game's SetShield does nothing.
+    void GiveShield(AFortPlayerPawnAthena* Pawn, float OldShield, float NewShield);
+
+    // Writes a line to the server log.
+    void Note(const char* Text);
 }

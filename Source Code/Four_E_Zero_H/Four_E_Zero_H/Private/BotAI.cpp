@@ -5471,7 +5471,7 @@ namespace BotAI
 
     static void TryBotReactiveBuild(AFortGameStateAthena* GameState)
     {
-        if (!GameState || !GameState->HasPlayerArray())
+        if (FConfiguration::BotDifficulty < 3 || !GameState || !GameState->HasPlayerArray())
             return;
 
         const int BuildAfterTicks = 0;
@@ -14117,26 +14117,21 @@ namespace BotAI
 
             Body.bHasGoal = false;   // pick a new destination afterwards
         }
-        else if (Level == 5 && Body.bHaveGoodPos)
-        {
-            FVector To(Body.LastGoodPos.X, Body.LastGoodPos.Y, Body.LastGoodPos.Z + 30.0);
-            Pawn->K2_SetActorLocation(To, false, (void*)nullptr, true);
-            Body.bHasGoal = false;
-            Did = "put back where it last walked freely";
-        }
         else
         {
-            double Top = 0.0;
+            // No teleporting: putting a stuck bot on the "highest surface above" left them in trees and on roofs.
+            const double Angle = (double)(rand() % 360) * 3.14159265358979323846 / 180.0;
 
-            if (BotGroundBelow(Pawn, Loc.X, Loc.Y, Loc.Z + 5000.0, Loc.Z - 200.0, Top))
+            if (BotPickSafeDirection(Pawn, Loc, Half, cos(Angle), sin(Angle), 1, OutX, OutY, Off))
             {
-                FVector To(Loc.X, Loc.Y, Top + Half + 10.0);
-                Pawn->K2_SetActorLocation(To, false, (void*)nullptr, true);
-                Did = "lifted out onto the highest surface above it";
+                Body.OverrideX = OutX;
+                Body.OverrideY = OutY;
+                Body.OverrideUntil = GStormTick + 60;
+                Did = "tried another way";
             }
             else
             {
-                Did = "nothing worked";
+                Did = "no safe way out";
             }
 
             Body.bHasGoal = false;
@@ -14642,6 +14637,25 @@ namespace BotAI
             return;
         }
 
+        // The move below does not collide, so look for a wall at chest and knee height first.
+        if (BotTraceAvailable() && Step > 1.0)
+        {
+            const double Ahead = (Step + 50.0) / Step;   // body radius beyond the step
+            for (const double Up : { 0.0, -Half * 0.5 })
+            {
+                alignas(16) uint8 HitBuffer[0x400] = {};
+                FVector Start(Loc.X, Loc.Y, Loc.Z + Up);
+                FVector End(Loc.X + (NX - Loc.X) * Ahead, Loc.Y + (NY - Loc.Y) * Ahead, Loc.Z + Up);
+
+                if (BotTraceGuarded((AActor*)Pawn, &Start, &End, 0, HitBuffer))
+                {
+                    GBodyScriptedBlocked++;
+                    SetVelocity(0.0, 0.0, 0.0);
+                    return;
+                }
+            }
+        }
+
         FVector To(NX, NY, Ground + Half + 2.0);
         Pawn->K2_SetActorLocation(To, false, (void*)nullptr, true);
 
@@ -14877,7 +14891,7 @@ namespace BotAI
             {
                 auto FireNow = BotFire.find(Pawn);
                 const bool bShootingNow = FireNow != BotFire.end() && FireNow->second.bFiring;
-                MakeBotSprint(Pawn, Body.bHasGoal && !bShootingNow && BotGaitWantsRun(Pawn), GStormTick);
+                MakeBotSprint(Pawn, FConfiguration::BotDifficulty >= 2 && Body.bHasGoal && !bShootingNow && BotGaitWantsRun(Pawn), GStormTick);
             }
 
 
@@ -16999,7 +17013,11 @@ namespace BotAI
         static const int Ticks[6] = { 8, 6, 3, 3, 2, 1 };
         return Ticks[FConfiguration::BotDifficulty];
     }
-    static constexpr int kMaxRampLevels = 8;            // most levels a ramp can climb
+    static int BotMaxRamp()   // most levels a ramp can climb
+    {
+        static const int Levels[6] = { 0, 0, 1, 2, 4, 8 };
+        return Levels[FConfiguration::BotDifficulty];
+    }
     static constexpr int kPeeksPerFight = 3;            // edit-peeks before the fight ends
     static constexpr double kBuildCloseRange = 1200.0;  // under 12 m = close-range sequence
 
@@ -17342,6 +17360,14 @@ namespace BotAI
         if (bStillRising)
             NZ = Loc.Z + 24.0;
 
+        // If the piece was destroyed or never appeared, drop instead of walking up thin air.
+        double Support = 0.0;
+        if (BotTraceAvailable() && !BotGroundBelow(Pawn, NX, NY, Loc.Z, NZ - Half - 150.0, Support))
+        {
+            SetBotMoveMode(Pawn, 3);
+            return false;
+        }
+
         FVector To(NX, NY, NZ);
         Pawn->K2_SetActorLocation(To, false, (void*)nullptr, true);
         SetBotMoveMode(Pawn, 1);
@@ -17452,9 +17478,11 @@ namespace BotAI
                 return false;
 
             // Stupid and Bad never build; above that, how eagerly depends on the slider
-            static const int BuildChance[6] = { 0, 0, 70, 85, 100, 100 };
+            static const int BuildChance[6] = { 0, 0, 20, 45, 75, 95 };
             const int Chance = BuildChance[FConfiguration::BotDifficulty];
-            if (Chance == 0 || (!bUnderFire && !bEnemyAbove && rand() % 100 >= Chance))
+            // rolled once every few seconds per bot, not every tick, or a low chance would still mean "always"
+            const int Roll100 = (int)((((uintptr_t)Pawn >> 6) * 37 + (uintptr_t)(GStormTick / 150) * 61) % 100);
+            if (Chance == 0 || Roll100 >= Chance)
                 return false;
 
             ResolveBuildSets();
@@ -17502,7 +17530,7 @@ namespace BotAI
                 const double Rise = (TLoc.Z - Half) - Feet;
                 int Need = (int)ceil(Rise / 384.0) + 2;
                 if (Need < 3) Need = 3;
-                if (Need > kMaxRampLevels) Need = kMaxRampLevels;
+                if (Need > BotMaxRamp()) Need = BotMaxRamp();
                 F.TargetLevels = Need;
             }
 
@@ -17652,7 +17680,7 @@ namespace BotAI
                 const double Top = F.BaseZ + (double)F.Level * 384.0;
 
                 const bool bNear = fabs(Dx) <= 768.0 && fabs(Dy) <= 768.0;
-                const bool bNeedUp = Top < (TL.Z - Half) + 100.0 && F.Level < kMaxRampLevels;
+                const bool bNeedUp = Top < (TL.Z - Half) + 100.0 && F.Level < BotMaxRamp();
 
                 F.Mode = 1;
                 F.Tile = FVector(F.StairCX, F.StairCY, 0.0);
@@ -17800,7 +17828,7 @@ namespace BotAI
                     const double TargetFeet = TL.Z - Half;
                     const double OurFeet = Loc.Z - Half;
 
-                    if (TargetFeet > OurFeet - 150.0 && F.Level < kMaxRampLevels)
+                    if (TargetFeet > OurFeet - 150.0 && F.Level < BotMaxRamp())
                     {
                         // the enemy is level with us or higher: build more ramps
                         if (F.Front.Actor && ActorIsLive((const UObject*)F.Front.Actor))
@@ -17811,7 +17839,7 @@ namespace BotAI
                         F.Tile = FVector(F.StairCX, F.StairCY, 0.0);
 
                         int Need = F.Level + 2;
-                        if (Need > kMaxRampLevels) Need = kMaxRampLevels;
+                        if (Need > BotMaxRamp()) Need = BotMaxRamp();
                         F.TargetLevels = Need;
 
                         F.Step = 0;
@@ -18788,7 +18816,7 @@ namespace BotAI
 
         if (!Sky.bActive)
         {
-            if (FConfiguration::BotDifficulty < 2 || bStorm || !BotHasAnyGun(Controller) || BotBreakActive(Pawn) || BotIsHealing(Pawn))
+            if (FConfiguration::BotDifficulty < 4 || bStorm || !BotHasAnyGun(Controller) || BotBreakActive(Pawn) || BotIsHealing(Pawn))
                 return false;
 
             if (!Pawn->HasCharacterMovement() || !Pawn->CharacterMovement || Pawn->CharacterMovement->MovementMode != 1)
@@ -19144,7 +19172,7 @@ namespace BotAI
                 const bool bInAir = GlidingBots.find((void*)Pawn) != GlidingBots.end();
 
                 if (!bInAir)
-                    MakeBotSprint(Pawn, !bShooting && BotGaitWantsRun(Pawn), reportCounter_forDir);
+                    MakeBotSprint(Pawn, FConfiguration::BotDifficulty >= 2 && !bShooting && BotGaitWantsRun(Pawn), reportCounter_forDir);
             }
             SilenceNativeSenses(AIController);
 
@@ -20400,7 +20428,7 @@ namespace BotAI
                                     Pawn->K2_SetActorRotation(Face, true);
                                 }
 
-                                if ((reportCounter_forDir % 24) == 0)
+                                if ((reportCounter_forDir % 24) == 0 && rand() % 5 < FConfiguration::BotDifficulty - 1)
                                 {
                                     FVector Hopup{};
                                     Hopup.X = Push.X * 120.0;

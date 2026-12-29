@@ -1407,6 +1407,69 @@ static int DumpAimGuarded(const wchar_t* File)
     }
 }
 
+// Finds what the game calls its controller layouts, so Builder Pro can switch to Combat Pro.
+static int DumpLayoutList(const wchar_t* File)
+{
+    std::wofstream Out(File, std::ios::trunc);
+    if (!Out)
+        return -1;
+
+    int Written = 0;
+    for (int i = 0; i < TUObjectArray::Num() && Written < 3000; i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        const std::wstring Kind = WideObjectName((const UObject*)Object->Class);
+        const std::wstring Name = Lowered(WideObjectName(Object));
+
+        bool bMatch = false;
+        for (const wchar_t* Part : { L"combatpro", L"builderpro", L"controllerconfig", L"controllerpreset",
+                                     L"gamepad", L"inputpreset", L"keybind", L"clientsettings" })
+            bMatch |= Name.find(Part) != std::wstring::npos;
+
+        // A list of choices counts if one of the choices is a layout name.
+        std::wstring Choices;
+        if (Kind == L"Enum" || Kind == L"UserDefinedEnum")
+        {
+            auto& Names = *(TArray<TPair<FName, int64>>*)(__int64(Object) + 0x40);
+            for (int n = 0; n < Names.Num(); n++)
+            {
+                const auto Text = Names[n].Key().ToString();
+                const std::wstring Entry(Text.begin(), Text.end());
+                const std::wstring Lower = Lowered(Entry);
+                bMatch |= Lower.find(L"combat") != std::wstring::npos || Lower.find(L"builderpro") != std::wstring::npos;
+                Choices += L"    " + Entry + L"=" + std::to_wstring(Names[n].Value()) + L"\n";
+            }
+        }
+
+        if (!bMatch)
+            continue;
+
+        std::wstring Path = WideObjectName(Object);
+        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
+            Path = WideObjectName((const UObject*)Outer) + L"." + Path;
+
+        Out << Kind << L"  " << Path << L"\n" << Choices;
+        Written++;
+        Out.flush();
+    }
+    return Written;
+}
+
+static int DumpLayoutGuarded(const wchar_t* File)
+{
+    __try
+    {
+        return DumpLayoutList(File);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return -1;
+    }
+}
+
 // Clicks once when a build piece is pulled out or switched.
 static void BuildImmediatelyTick()
 {
@@ -1444,6 +1507,13 @@ static void BuildImmediatelyTick()
 
     if (!GameOptions::GameIsForeground() || (GetAsyncKeyState(VK_LBUTTON) & 0x8000))
         return;
+
+    // On controller, press RT instead of clicking the mouse.
+    if (GameOptions::bPadActive && GameOptions::GetPadOG)
+    {
+        GameOptions::FireUntil = GetTickCount64() + 80;
+        return;
+    }
 
     Input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
     SendInput(1, &Input, sizeof(Input));
@@ -1497,6 +1567,15 @@ static void BuilderProTick(ULONGLONG Now)
     auto Controller = LocalController();
     const bool bBuilding = Controller && InBuildMode(Controller) && !IsEditing(Controller);
     GameOptions::bInBuild = bBuilding;
+
+    // Tells controller auto run whether the pawn is still sprinting (movement style 3).
+    int Sprint = -1;
+    const int32 PawnOffset = Controller ? ReflectedOffset(Controller, "Pawn") : -1;
+    UObject* Pawn = PawnOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)PawnOffset) : nullptr;
+    const int32 StyleOffset = Pawn ? ReflectedOffset(Pawn, "CurrentMovementStyle") : -1;
+    if (StyleOffset >= 0)
+        Sprint = GetFromOffset<uint8>(Pawn, (uint32)StyleOffset) == 3;
+    GameOptions::Sprinting = Sprint;
 
     XINPUT_STATE Pad{};
     const bool bPad = GameOptions::ReadPad(Pad);
@@ -1588,7 +1667,8 @@ static void AutoMaterialTick(ULONGLONG Now)
         return;
 
     XINPUT_STATE Pad{};
-    const bool bTrigger = !GameOptions::bBuilderPro && GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger > 80;
+    const bool bTrigger = !GameOptions::bBuilderPro &&
+        (GetTickCount64() < GameOptions::FireUntil || (GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger > 80));
     const bool bMouse = !GTurboBuild.load() && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     if (!bTrigger && !bMouse)
         return;
@@ -1864,15 +1944,6 @@ static void GameThreadTick()
 
     static ULONGLONG LastTurbo = 0, LastKillFeed = 0, LastStorm = 0, LastGliders = 0;
 
-    // The HUD is rebuilt between matches, so look for it again every couple of seconds.
-    static ULONGLONG LastBars = 0;
-    if (Now - LastBars >= 2000)
-    {
-        LastBars = Now;
-        GTickStage = 1;
-        LongHealthBarsTick();
-    }
-
     if (GFaultToReport)
     {
         GFaultToReport = false;
@@ -1954,12 +2025,48 @@ static int GameThreadTickGuarded()
     }
 }
 
+// The long bars are for every player with this DLL, host or joined. They run on their own, so a fault in
+// some other feature can never switch them off.
+static void LongHealthBarsGuarded()
+{
+    static ULONGLONG LastBars = 0;
+    static int BarFaults = 0;
+
+    // The HUD is rebuilt between matches, so look for it again every couple of seconds.
+    const ULONGLONG Now = GetTickCount64();
+    if (BarFaults >= 10 || Now - LastBars < 2000)
+        return;
+    LastBars = Now;
+
+    __try
+    {
+        LongHealthBarsTick();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        BarFaults++;
+    }
+}
+
 static void ProcessEventHook(UObject* Object, UFunction* Function, void* Params)
 {
     const DWORD GameThread = GGameThreadId.load(std::memory_order_relaxed);
 
-    if (GInOurCode || GFaults >= 3 || GameThread == 0 || !Function || GetCurrentThreadId() != GameThread)
+    if (GInOurCode || GameThread == 0 || !Function || GetCurrentThreadId() != GameThread)
         return ProcessEventOG(Object, Function, Params);
+
+    if (GFaults >= 3)
+    {
+        GameOptions::bInBuild = false;   // nothing updates it any more, so give LT back
+        GameOptions::Sprinting = -1;
+
+        ProcessEventOG(Object, Function, Params);
+
+        GInOurCode++;
+        LongHealthBarsGuarded();
+        GInOurCode--;
+        return;
+    }
 
     if (Params && Function->Name.ComparisonIndex == GNameClientMessage.ComparisonIndex)
     {
@@ -1978,6 +2085,7 @@ static void ProcessEventHook(UObject* Object, UFunction* Function, void* Params)
     ProcessEventOG(Object, Function, Params);
 
     GInOurCode++;
+    LongHealthBarsGuarded();
     const int TickFault = GameThreadTickGuarded();
     GInOurCode--;
 
@@ -2290,5 +2398,6 @@ void Client::Init()
     CreateThread(0, 0, (LPTHREAD_START_ROUTINE)ClientThread, 0, 0, 0);
     GameOptions::DumpHud = DumpHudGuarded;
     GameOptions::DumpAim = DumpAimGuarded;
+    GameOptions::DumpLayout = DumpLayoutGuarded;
     CreateThread(0, 0, GameOptions::Run, 0, 0, 0);
 }

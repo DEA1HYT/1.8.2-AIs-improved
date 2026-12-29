@@ -1266,14 +1266,12 @@ static void BuilderProTick(ULONGLONG Now)
 }
 
 // Writes the names of the health and shield HUD objects, so the right widgets can be resized.
-static void DumpHudTick()
+// Runs on the F8 window's thread, so it works even if the game-thread tick has stopped.
+static int DumpHudList(const wchar_t* File)
 {
-    if (!GameOptions::bDumpHud.exchange(false))
-        return;
-
-    wchar_t Folder[MAX_PATH] = L".";
-    GetEnvironmentVariableW(L"LOCALAPPDATA", Folder, MAX_PATH);
-    std::wofstream Out(std::wstring(Folder) + L"\\FourEZeroH_hud.txt", std::ios::trunc);
+    std::wofstream Out(File, std::ios::trunc);
+    if (!Out)
+        return -1;
 
     int Written = 0;
     for (int i = 0; i < TUObjectArray::Num() && Written < 3000; i++)
@@ -1301,6 +1299,20 @@ static void DumpHudTick()
 
         Out << Class << L"  " << Path << L"\n";
         Written++;
+        Out.flush();
+    }
+    return Written;
+}
+
+static int DumpHudGuarded(const wchar_t* File)
+{
+    __try
+    {
+        return DumpHudList(File);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return -1;
     }
 }
 
@@ -1329,7 +1341,6 @@ static void GameThreadTick()
         EditHoldTick(Now);
         BuildImmediatelyTick();
         BuilderProTick(Now);
-        DumpHudTick();
     }
 
     if (!GKillFeedBroken && !GNoKillerDeaths.empty() && Now - LastKillFeed >= 250)
@@ -1716,5 +1727,6 @@ void Client::Init()
     InstallGameThreadHook();
 
     CreateThread(0, 0, (LPTHREAD_START_ROUTINE)ClientThread, 0, 0, 0);
+    GameOptions::DumpHud = DumpHudGuarded;
     CreateThread(0, 0, GameOptions::Run, 0, 0, 0);
 }

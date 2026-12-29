@@ -1758,6 +1758,17 @@ static void ApplyWeaponSpread()
     }
 }
 
+static void ApplyWeaponSpreadGuarded()
+{
+    __try
+    {
+        ApplyWeaponSpread();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
 static bool HandleWideSpreadMessage(void* Params)
 {
     const wchar_t* Text = *(const wchar_t**)Params;
@@ -1766,7 +1777,12 @@ static bool HandleWideSpreadMessage(void* Params)
     if (!Text || Length < 17 || wcsncmp(Text, L"E0H_WIDESPREAD ", 15) != 0)
         return false;
 
-    GWideSpread = Text[15] == L'1';   // applied by the tick below
+    const bool bWide = Text[15] == L'1';
+    if (bWide != GWideSpread)
+    {
+        GWideSpread = bWide;
+        ApplyWeaponSpreadGuarded();
+    }
     return true;
 }
 
@@ -2150,7 +2166,7 @@ static int DumpHudList(const wchar_t* File)
     DumpCardMaterials(Out);
 
     int Written = 0;
-    for (int i = 0; i < TUObjectArray::Num() && Written < 3000; i++)
+    for (int i = 0; i < TUObjectArray::Num() && Written < 20000; i++)
     {
         auto Object = TUObjectArray::GetObjectByIndex(i);
         if (!Object || !Object->Class)
@@ -2170,7 +2186,7 @@ static int DumpHudList(const wchar_t* File)
 
         const std::wstring Class = WideObjectName((const UObject*)Object->Class);
         bool bWidget = false;
-        for (const wchar_t* Part : { L"Box", L"Image", L"Bar", L"Widget", L"Panel", L"Slot", L"Overlay", L"_C", L"Text" })
+        for (const wchar_t* Part : { L"Box", L"Image", L"Bar", L"Widget", L"Panel", L"Slot", L"Overlay", L"_C" })
             bWidget |= Class.find(Part) != std::wstring::npos;
         if (!bWidget)
             continue;
@@ -2642,6 +2658,32 @@ static void NamePanelGuarded(ULONGLONG Now)
     }
 }
 
+// Each step has its own crash guard, so one bad step cannot switch the others off.
+static bool StepFaulted(void (*Step)(ULONGLONG), ULONGLONG Now)
+{
+    __try
+    {
+        Step(Now);
+        return false;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return true;
+    }
+}
+
+static void RunStep(int Index, const wchar_t* Name, void (*Step)(ULONGLONG), ULONGLONG Now)
+{
+    static int Faults[16] = {};
+    if (Faults[Index] >= 3 || !StepFaulted(Step, Now))
+        return;
+
+    GTickFaults++;
+    GFaultStage = 100 + Index;
+    if (++Faults[Index] == 1 || Faults[Index] == 3)
+        TellServer(std::wstring(L"client step crashed: ") + Name + (Faults[Index] == 3 ? L" (now switched off)" : L""));
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -2677,21 +2719,17 @@ static void GameThreadTick()
     if (Now - LastTurbo >= 16)
     {
         LastTurbo = Now;
-        GTickStage = 2;
-        TurboBuildTick(Now);
-        GTickStage = 3;
-        EditHoldTick(Now);
-        EditAimAssistTick();
-        GTickStage = 4;
-        BuildImmediatelyTick();
-        GTickStage = 5;
-        BuilderProTick(Now);
-        AutoMaterialTick(Now);
-        BuildExtrasTick(Now);
-        WeaponSpreadTick(Now);
-        RenameWeaponsTick(Now);
-        RarityColorsTick(Now);
-        AimAccuracyTick(Now);
+        RunStep(0, L"TurboBuildTick", TurboBuildTick, Now);
+        RunStep(1, L"EditHoldTick", EditHoldTick, Now);
+        RunStep(2, L"EditAimAssistTick", [](ULONGLONG) { EditAimAssistTick(); }, Now);
+        RunStep(3, L"BuildImmediatelyTick", [](ULONGLONG) { BuildImmediatelyTick(); }, Now);
+        RunStep(4, L"BuilderProTick", BuilderProTick, Now);
+        RunStep(5, L"AutoMaterialTick", AutoMaterialTick, Now);
+        RunStep(6, L"BuildExtrasTick", BuildExtrasTick, Now);
+        RunStep(7, L"WeaponSpreadTick", WeaponSpreadTick, Now);
+        RunStep(8, L"RenameWeaponsTick", RenameWeaponsTick, Now);
+        RunStep(9, L"RarityColorsTick", RarityColorsTick, Now);
+        RunStep(10, L"AimAccuracyTick", AimAccuracyTick, Now);
         GTickStage = 6;
     }
 
@@ -2751,7 +2789,7 @@ static void ProcessEventHook(UObject* Object, UFunction* Function, void* Params)
 {
     const DWORD GameThread = GGameThreadId.load(std::memory_order_relaxed);
 
-    if (GInOurCode || GFaults >= 3 || GameThread == 0 || !Function || GetCurrentThreadId() != GameThread)
+    if (GInOurCode || GameThread == 0 || !Function || GetCurrentThreadId() != GameThread)
         return ProcessEventOG(Object, Function, Params);
 
     if (Params && Function->Name.ComparisonIndex == GNameClientMessage.ComparisonIndex)
@@ -2763,6 +2801,9 @@ static void ProcessEventHook(UObject* Object, UFunction* Function, void* Params)
         if (bOurs)
             return;
     }
+
+    if (GFaults >= 3)
+        return ProcessEventOG(Object, Function, Params);
 
     GInOurCode++;
     const int BeforeFault = BeforeEventGuarded(Object, Function, Params);

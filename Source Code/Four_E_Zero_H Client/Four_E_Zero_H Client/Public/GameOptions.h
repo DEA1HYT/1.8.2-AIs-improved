@@ -16,6 +16,7 @@ namespace GameOptions
     inline std::atomic<bool> bSprintByDefault{ false };
     inline std::atomic<int> EditHoldMs{ 0 };
     inline std::atomic<bool> bBuilderPro{ false };
+    inline std::atomic<bool> bDumpHud{ false };
     inline std::atomic<bool> bInBuild{ false };      // written by the game thread
 
     // The game's XInputGetState, once hooked.
@@ -167,6 +168,7 @@ namespace GameOptions
             else if (Id == 2) bAutoRun = Checked();
             else if (Id == 3) bSprintByDefault = Checked();
             else if (Id == 5) bBuilderPro = Checked();
+            else if (Id == 6) bDumpHud = true;
             else if (Id == 4 && HIWORD(WParam) == CBN_SELCHANGE)
             {
                 const auto Picked = SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
@@ -196,7 +198,7 @@ namespace GameOptions
         RegisterClassW(&Class);
 
         Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F8)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 260, nullptr, nullptr, Class.hInstance, nullptr);
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 300, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -218,6 +220,8 @@ namespace GameOptions
         Box(L"Sprint by default", 68, 3, bSprintByDefault);
         Box(L"Builder Pro (controller)", 96, 5, bBuilderPro);
         Add(L"STATIC", L"Edit hold time", 0, 132, 18, 0);
+
+        Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 190, 28, 6);
 
         HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 152, 160, 4);
         int Selected = 0;

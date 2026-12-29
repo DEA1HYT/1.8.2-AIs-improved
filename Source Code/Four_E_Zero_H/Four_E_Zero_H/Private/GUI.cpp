@@ -9,9 +9,9 @@
 #include "../Public/BotAI.h"
 #include "../Public/Configuration.h"
 #include "../Public/Events.h"
-#include "../../FortniteGame/Public/LootControl.h"
 #include <d3d11.h>
 #include <commdlg.h>
+#include "../../FortniteGame/Public/LootControl.h"
 #include <fstream>
 #include <sstream>
 #pragma comment(lib, "d3d11.lib")

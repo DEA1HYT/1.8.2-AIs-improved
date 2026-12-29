@@ -43,11 +43,20 @@ static AFortPlayerControllerAthena* GPendingEdit = nullptr;
 static ULONGLONG GPendingEditAt = 0;
 
 static int32 ReflectedOffset(const UObject* Object, const char* Name);
+static std::wstring WideObjectName(const UObject* Object);
+static std::vector<const UObject*> FloatsOf(const UClass* Class);
 
 static bool IsEditing(AFortPlayerControllerAthena* Controller)
 {
     const int32 Offset = ReflectedOffset(Controller, "EditBuildingActor");
     return Offset >= 0 && GetFromOffset<UObject*>(Controller, (uint32)Offset);
+}
+
+// Builder Pro always has "hold to edit", so "Off" means a short hold there.
+static int PadEditHoldMs()
+{
+    const int Chosen = GameOptions::EditHoldMs;
+    return Chosen > 0 ? Chosen : (GameOptions::bBuilderPro ? 200 : 0);
 }
 
 static void EditNow(AFortPlayerControllerAthena* Controller)
@@ -62,9 +71,9 @@ static void EditNow(AFortPlayerControllerAthena* Controller)
 void PerformBuildingEditInteraction(AFortPlayerControllerAthena* _this)
 {
     // Confirming or leaving an edit stays instant.
-    if (GameOptions::EditHoldMs > 0 && !IsEditing(_this))
+    if (PadEditHoldMs() > 0 && !IsEditing(_this))
     {
-        if (GetAsyncKeyState('G') & 0x8000)
+        if (GameOptions::EditHoldMs > 0 && (GetAsyncKeyState('G') & 0x8000))
         {
             GPendingEdit = _this;
             GPendingEditAt = GetTickCount64() + GameOptions::EditHoldMs;
@@ -379,11 +388,106 @@ static bool InBuildMode(AFortPlayerControllerAthena* Controller)
     return Fn && Controller->Call<bool>(Fn);
 }
 
+struct FInventoryItem
+{
+    const uint8* Guid = nullptr;
+    int32 Count = 0;
+};
+
+static bool FindInInventory(AFortPlayerControllerAthena* Controller, const wchar_t* ItemName, FInventoryItem& Out)
+{
+    const int32 InventoryOffset = ReflectedOffset(Controller, "WorldInventory");
+    auto Inventory = InventoryOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)InventoryOffset) : nullptr;
+    const int32 ListOffset = ReflectedOffset(Inventory, "Inventory");
+    auto List = FindStruct("FortItemList");
+    auto Entry = FindStruct("FortItemEntry");
+    if (ListOffset < 0 || !List || !Entry)
+        return false;
+
+    const uint32 EntriesOffset = List->GetOffset("ReplicatedEntries");
+    const uint32 DefinitionOffset = Entry->GetOffset("ItemDefinition");
+    const uint32 GuidOffset = Entry->GetOffset("ItemGuid");
+    const uint32 CountOffset = Entry->GetOffset("Count");
+    const int32 EntrySize = Entry->GetPropertiesSize();
+    if (EntriesOffset == (uint32)-1 || DefinitionOffset == (uint32)-1 || GuidOffset == (uint32)-1 || CountOffset == (uint32)-1)
+        return false;
+
+    const uint8* Array = (const uint8*)Inventory + ListOffset + EntriesOffset;
+    const uint8* Data = *(const uint8* const*)Array;
+    const int32 Num = *(const int32*)(Array + 8);
+
+    bool bFound = false;
+    for (int i = 0; Data && i < Num; i++)
+    {
+        const uint8* Item = Data + i * EntrySize;
+        auto Definition = *(const UObject* const*)(Item + DefinitionOffset);
+        if (!Definition || WideObjectName(Definition) != ItemName)
+            continue;
+
+        bFound = true;
+        Out.Guid = Item + GuidOffset;
+        Out.Count += *(const int32*)(Item + CountOffset);   // add up every stack
+    }
+    return bFound;
+}
+
+// ---- auto material change ----
+static const wchar_t* const MaterialTags[3] = { L"_W1_", L"_S1_", L"_M1_" };
+static const wchar_t* const MaterialItems[3] = { L"WoodItemData", L"StoneItemData", L"MetalItemData" };
+
+static int MaterialOf(const std::wstring& ClassName)
+{
+    for (int i = 0; i < 3; i++)
+        if (ClassName.find(MaterialTags[i]) != std::wstring::npos)
+            return i;
+    return -1;
+}
+
+static bool CanAfford(AFortPlayerControllerAthena* Controller, int Material)
+{
+    FInventoryItem Item;
+    return FindInInventory(Controller, MaterialItems[Material], Item) && Item.Count >= 10;
+}
+
+static int GMaterialPick = -1;   // chosen with D-pad left when the game did not switch by itself
+
+// The same piece in the chosen material, or in the next one that can be paid for.
+static UClass* MaterialFor(AFortPlayerControllerAthena* Controller, UClass* Class)
+{
+    const std::wstring Name = WideObjectName((const UObject*)Class);
+    const int Current = MaterialOf(Name);
+    if (Current < 0)
+        return Class;
+
+    int Wanted = (GameOptions::bBuilderPro && GMaterialPick >= 0) ? GMaterialPick : Current;
+
+    if (GameOptions::bAutoMaterial && !Controller->bBuildFree)
+    {
+        for (int Step = 0; Step < 3; Step++)
+        {
+            if (CanAfford(Controller, (Wanted + Step) % 3))
+            {
+                Wanted = (Wanted + Step) % 3;
+                break;
+            }
+        }
+    }
+
+    if (Wanted == Current)
+        return Class;
+
+    std::wstring Other = Name;
+    Other.replace(Other.find(MaterialTags[Current]), 4, MaterialTags[Wanted]);
+    const std::string Narrow(Other.begin(), Other.end());
+    auto Found = FindClass(Narrow.c_str());
+    return Found ? (UClass*)Found : Class;
+}
+
 static void SendPlacement(AFortPlayerControllerAthena* Controller, UClass* Class, const float (&Loc)[3], const float (&Rot)[3], bool bMirrored)
 {
     alignas(16) uint8 Buffer[0x110] = {};
 
-    *(UClass**)(Buffer + GCreateDataOffset) = Class;
+    *(UClass**)(Buffer + GCreateDataOffset) = MaterialFor(Controller, Class);
     *(int32*)(Buffer + GCreateDataOffset + 8) = GTurbo.PreviousLevel;
     *(int32*)(Buffer + GCreateDataOffset + 12) = GTurbo.UpgradeLevel;
     memcpy(Buffer + GCreateLocOffset, Loc, sizeof(Loc));
@@ -1143,7 +1247,7 @@ static void EditHoldTick(ULONGLONG Now)
     static bool bWasDown = false, bUsed = false;
     static ULONGLONG DownAt = 0;
 
-    const bool bOwn = GameOptions::EditHoldMs > 0 && GameOptions::GetPadOG && PerformBuildingEditInteractionOG &&
+    const bool bOwn = PadEditHoldMs() > 0 && GameOptions::GetPadOG && PerformBuildingEditInteractionOG &&
                       Controller && GameOptions::GameIsForeground();
     GameOptions::bOwnEdit = bOwn;
 
@@ -1162,7 +1266,7 @@ static void EditHoldTick(ULONGLONG Now)
         if (bUsed)
             EditNow(Controller);
     }
-    else if (bDown && !bUsed && Now - DownAt >= (ULONGLONG)GameOptions::EditHoldMs)
+    else if (bDown && !bUsed && Now - DownAt >= (ULONGLONG)PadEditHoldMs())
     {
         bUsed = true;
         EditNow(Controller);
@@ -1363,46 +1467,22 @@ static const FBuildPiece BuildPieces[4] = {
 // Equips a build piece straight from the inventory, with no key or mouse input.
 static bool SelectPiece(AFortPlayerControllerAthena* Controller, const wchar_t* ItemName)
 {
-    const int32 InventoryOffset = ReflectedOffset(Controller, "WorldInventory");
-    auto Inventory = InventoryOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)InventoryOffset) : nullptr;
-    const int32 ListOffset = ReflectedOffset(Inventory, "Inventory");
-    auto List = FindStruct("FortItemList");
-    auto Entry = FindStruct("FortItemEntry");
-    if (ListOffset < 0 || !List || !Entry)
+    FInventoryItem Item;
+    if (!FindInInventory(Controller, ItemName, Item))
         return false;
 
-    const uint32 EntriesOffset = List->GetOffset("ReplicatedEntries");
-    const uint32 DefinitionOffset = Entry->GetOffset("ItemDefinition");
-    const uint32 GuidOffset = Entry->GetOffset("ItemGuid");
-    const int32 EntrySize = Entry->GetPropertiesSize();
-    if (EntriesOffset == (uint32)-1 || DefinitionOffset == (uint32)-1 || GuidOffset == (uint32)-1)
-        return false;
-
-    const uint8* Array = (const uint8*)Inventory + ListOffset + EntriesOffset;
-    const uint8* Data = *(const uint8* const*)Array;
-    const int32 Count = *(const int32*)(Array + 8);
-
-    for (int i = 0; Data && i < Count; i++)
+    for (const char* Name : { "ServerExecuteInventoryItem", "ClientEquipItem" })
     {
-        const uint8* Item = Data + i * EntrySize;
-        auto Definition = *(const UObject* const*)(Item + DefinitionOffset);
-        if (!Definition || WideObjectName(Definition) != ItemName)
+        auto Function = Controller->GetFunction(Name);
+        if (!Function)
             continue;
 
-        for (const char* Name : { "ServerExecuteInventoryItem", "ClientEquipItem" })
-        {
-            auto Function = Controller->GetFunction(Name);
-            if (!Function)
-                continue;
-
-            alignas(16) uint8 Params[0x40] = {};
-            memcpy(Params, Item + GuidOffset, 0x10);
-            Params[0x10] = 1;   // ClientEquipItem's bForceExecute
-            Controller->ProcessEvent(Function, Params);
-        }
-        return true;
+        alignas(16) uint8 Params[0x40] = {};
+        memcpy(Params, Item.Guid, 0x10);
+        Params[0x10] = 1;   // ClientEquipItem's bForceExecute
+        Controller->ProcessEvent(Function, Params);
     }
-    return false;
+    return true;
 }
 
 // Our own controller layout. A press selects the piece and places it; holding keeps building.
@@ -1497,6 +1577,104 @@ static void BuilderProTick(ULONGLONG Now)
     memcpy(LastRot, Rot, sizeof(Rot));
 }
 
+static void AutoMaterialTick(ULONGLONG Now)
+{
+    static ULONGLONG LastSend = 0;
+    static float LastLoc[3] = {}, LastRot[3] = {};
+
+    auto Controller = LocalController();
+    if (!GameOptions::bAutoMaterial || !Controller || !GameOptions::GameIsForeground() || Now - LastSend < 60 ||
+        !InBuildMode(Controller) || IsEditing(Controller))
+        return;
+
+    XINPUT_STATE Pad{};
+    const bool bTrigger = !GameOptions::bBuilderPro && GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger > 80;
+    const bool bMouse = !GTurboBuild.load() && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    if (!bTrigger && !bMouse)
+        return;
+
+    FindCreateBuildingParams(Controller);
+
+    const int32 ClassOffset = ReflectedOffset(Controller, "CurrentBuildableClass");
+    auto Preview = (ABuildingPlayerPrimitivePreview*)Controller->BuildPreviewMarker;
+    if (!GCreateUsable || ClassOffset < 0 || !Preview || Preview->bHidden)
+        return;
+
+    UClass* Class = GetFromOffset<UClass*>(Controller, (uint32)ClassOffset);
+    if (!Class || MaterialFor(Controller, Class) == Class)
+        return;   // the selected material still works, so the game places it
+
+    const FVector Location = ((AActor*)Preview)->K2_GetActorLocation();
+    const FRotator Rotation = ((AActor*)Preview)->K2_GetActorRotation();
+    const float Loc[3] = { (float)Location.X, (float)Location.Y, (float)Location.Z };
+    const float Rot[3] = { (float)Rotation.Pitch, (float)Rotation.Yaw, (float)Rotation.Roll };
+
+    if (Now - LastSend < 400 && memcmp(LastLoc, Loc, sizeof(Loc)) == 0 && memcmp(LastRot, Rot, sizeof(Rot)) == 0)
+        return;
+
+    SendPlacement(Controller, Class, Loc, Rot, Controller->bBuildPreviewMirrored);
+    LastSend = Now;
+    memcpy(LastLoc, Loc, sizeof(Loc));
+    memcpy(LastRot, Rot, sizeof(Rot));
+}
+
+// Build mode extras from the Builder Pro layout: D-pad left changes material, R3 repairs.
+static void BuildExtrasTick(ULONGLONG Now)
+{
+    static bool bLeftWas = false, bStickWas = false;
+    static ULONGLONG CheckAt = 0;
+    static int Before = -1;
+
+    XINPUT_STATE Pad{};
+    const bool bPad = GameOptions::ReadPad(Pad);
+    const bool bLeft = bPad && (Pad.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
+    const bool bStick = bPad && (Pad.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
+    const bool bLeftPressed = bLeft && !bLeftWas, bStickPressed = bStick && !bStickWas;
+    bLeftWas = bLeft;
+    bStickWas = bStick;
+
+    if (!GameOptions::bBuilderPro)
+        GMaterialPick = -1;
+
+    auto Controller = LocalController();
+    if (!GameOptions::bBuilderPro || !Controller || !GameOptions::GameIsForeground() || !InBuildMode(Controller) ||
+        IsEditing(Controller))
+    {
+        CheckAt = 0;
+        return;
+    }
+
+    const int32 ClassOffset = ReflectedOffset(Controller, "CurrentBuildableClass");
+    UClass* Class = ClassOffset >= 0 ? GetFromOffset<UClass*>(Controller, (uint32)ClassOffset) : nullptr;
+    const int Current = Class ? MaterialOf(WideObjectName((const UObject*)Class)) : -1;
+
+    if (bLeftPressed && Current >= 0)
+    {
+        Before = Current;
+        CheckAt = Now + 200;
+    }
+    else if (CheckAt && Now >= CheckAt)
+    {
+        CheckAt = 0;
+        // If the game switched material itself, follow it. If it did not, we do.
+        if (Current != Before)
+            GMaterialPick = -1;
+        else
+            GMaterialPick = ((GMaterialPick >= 0 ? GMaterialPick : Current) + 1) % 3;
+    }
+
+    if (bStickPressed && Controller->TargetedBuilding &&
+        !Controller->TargetedBuilding->IsA<ABuildingPlayerPrimitivePreview>())
+    {
+        if (auto Repair = Controller->GetFunction("ServerRepairBuildingActor"))
+        {
+            alignas(16) uint8 Params[0x10] = {};
+            *(AActor**)Params = Controller->TargetedBuilding;
+            Controller->ProcessEvent(Repair, Params);
+        }
+    }
+}
+
 // Writes the names of the health and shield HUD objects, so the right widgets can be resized.
 // What the game-thread code has managed to do, reported at the top of the HUD list.
 static unsigned long long GTickCount = 0;
@@ -1504,7 +1682,7 @@ static int GTickStage = 0, GFaultStage = 0, GTickFaults = 0;
 static int GBarsFound = 0;
 static float GBarBefore = -1.f, GBarAfter = -1.f;
 
-// Runs on the F8 window's thread, so it works even if the game-thread tick has stopped.
+// Runs on the F3 window's thread, so it works even if the game-thread tick has stopped.
 static int DumpHudList(const wchar_t* File)
 {
     std::wofstream Out(File, std::ios::trunc);
@@ -1534,12 +1712,30 @@ static int DumpHudList(const wchar_t* File)
 
         const std::wstring Class = WideObjectName((const UObject*)Object->Class);
         bool bWidget = false;
-        for (const wchar_t* Part : { L"Box", L"Image", L"Bar", L"Widget", L"Panel", L"Slot", L"Overlay", L"_C" })
+        for (const wchar_t* Part : { L"Box", L"Image", L"Bar", L"Widget", L"Panel", L"Slot", L"Overlay", L"_C", L"Text" })
             bWidget |= Class.find(Part) != std::wstring::npos;
         if (!bWidget)
             continue;
 
         Out << Class << L"  " << Path << L"\n";
+
+        if (Lower.find(L"hitpointbar") != std::wstring::npos)
+        {
+            const UObject* Widget = (const UObject*)Object;
+            for (auto Property : FloatsOf(Widget->Class))
+                Out << L"    " << WideObjectName(Property) << L"="
+                    << GetFromOffset<float>(Widget, GetFromOffset<uint32>(Property, Offsets::Offset_Internal)) << L"\n";
+
+            const int32 Move = ReflectedOffset(Widget, "RenderTransform");
+            if (Move >= 0)
+                Out << L"    moved=" << GetFromOffset<float>(Widget, (uint32)Move) << L"," << GetFromOffset<float>(Widget, (uint32)Move + 4) << L"\n";
+
+            const int32 Layout = ReflectedOffset(Widget, "LayoutData");   // canvas slots
+            if (Layout >= 0)
+                Out << L"    offsets=" << GetFromOffset<float>(Widget, (uint32)Layout) << L"," << GetFromOffset<float>(Widget, (uint32)Layout + 4)
+                    << L"," << GetFromOffset<float>(Widget, (uint32)Layout + 8) << L"," << GetFromOffset<float>(Widget, (uint32)Layout + 12) << L"\n";
+        }
+
         Written++;
         Out.flush();
     }
@@ -1558,12 +1754,50 @@ static int DumpHudGuarded(const wchar_t* File)
     }
 }
 
+// Every number (float property) that a class and its parents declare.
+static std::vector<const UObject*> FloatsOf(const UClass* Class)
+{
+    // Built once; both the game thread and the F3 window thread use it.
+    static const std::map<const UObject*, std::vector<const UObject*>> ByOwner = []
+    {
+        std::map<const UObject*, std::vector<const UObject*>> Result;
+        for (int i = 0; i < TUObjectArray::Num(); i++)
+        {
+            auto Object = TUObjectArray::GetObjectByIndex(i);
+            if (Object && Object->Class && Object->Outer && WideObjectName((const UObject*)Object->Class) == L"FloatProperty")
+                Result[(const UObject*)Object->Outer].push_back((const UObject*)Object);
+        }
+        return Result;
+    }();
+
+    std::vector<const UObject*> All;
+    for (const UStruct* Struct = Class; Struct; Struct = Struct->GetSuper())
+    {
+        auto Found = ByOwner.find((const UObject*)Struct);
+        if (Found != ByOwner.end())
+            All.insert(All.end(), Found->second.begin(), Found->second.end());
+    }
+    return All;
+}
+
+// The bar's tip is placed from a stored copy of the old width, so those copies get the new one.
+static void MatchBarTips(const UObject* Bar, float OldWidth, float NewWidth)
+{
+    for (auto Property : FloatsOf((const UClass*)Bar->Class))
+    {
+        float& Value = GetFromOffset<float>(Bar, GetFromOffset<uint32>(Property, Offsets::Offset_Internal));
+        if (Value > OldWidth - 0.5f && Value < OldWidth + 0.5f)
+            Value = NewWidth;
+    }
+}
+
 // The 1.6 HUD: longer health and shield bars. Only the bar's width box changes, so text and icons keep their shape.
 static void LongHealthBarsTick()
 {
     constexpr float kScale = 503.f / 377.f;     // measured from the two 1080p screenshots
     static std::map<const UObject*, float> Applied;
     static const UClass* SizeBoxClass = nullptr;
+    static std::map<const UObject*, std::pair<float, float>> Widths;   // old and new
 
     for (int i = 0; i < TUObjectArray::Num(); i++)
     {
@@ -1582,10 +1816,15 @@ static void LongHealthBarsTick()
             continue;
 
         bool bBar = false, bLocal = false;
+        const UObject* Bar = nullptr;
         for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
         {
             const std::wstring Name = WideObjectName((const UObject*)Outer);
-            bBar |= Name == L"HitPointBarHealth" || Name == L"HitPointBarShield";
+            if (Name == L"HitPointBarHealth" || Name == L"HitPointBarShield")
+            {
+                bBar = true;
+                Bar = (const UObject*)Outer;
+            }
             bLocal |= Name == L"LocalPlayerHitPointInfo";
         }
         if (!bBar || !bLocal)
@@ -1599,7 +1838,11 @@ static void LongHealthBarsTick()
         const float Width = GetFromOffset<float>(Object, (uint32)Offset);
         auto Found = Applied.find((const UObject*)Object);
         if (Found != Applied.end() && Found->second == Width)
+        {
+            const auto& Pair = Widths[(const UObject*)Object];
+            MatchBarTips(Bar, Pair.first, Pair.second);
             continue;
+        }
 
         // 503 covers a box that had no width of its own yet.
         float Wanted = Width > 0.f ? Width * kScale : 503.f;
@@ -1608,6 +1851,8 @@ static void LongHealthBarsTick()
         GBarBefore = Width;
         GBarAfter = GetFromOffset<float>(Object, (uint32)Offset);
         Applied[(const UObject*)Object] = GetFromOffset<float>(Object, (uint32)Offset);
+        Widths[(const UObject*)Object] = { Width > 0.f ? Width : 377.f, GBarAfter };
+        MatchBarTips(Bar, Width > 0.f ? Width : 377.f, GBarAfter);
     }
 }
 
@@ -1652,6 +1897,8 @@ static void GameThreadTick()
         BuildImmediatelyTick();
         GTickStage = 5;
         BuilderProTick(Now);
+        AutoMaterialTick(Now);
+        BuildExtrasTick(Now);
         GTickStage = 6;
     }
 
@@ -1852,7 +2099,7 @@ void ClientThread()
 
         AskTheGameThreadForTheHook();
 
-        if (!bPressed && GetAsyncKeyState(VK_F3))
+        if (!bPressed && GetAsyncKeyState(VK_F8))
         {
             bPressed = true;
 
@@ -1886,7 +2133,7 @@ void ClientThread()
             GTurboToggles++;
         }
 
-        else if (!GetAsyncKeyState(VK_F3) && !GetAsyncKeyState(VK_F4) && !GetAsyncKeyState(VK_F5) && !GetAsyncKeyState(VK_F7))
+        else if (!GetAsyncKeyState(VK_F8) && !GetAsyncKeyState(VK_F4) && !GetAsyncKeyState(VK_F5) && !GetAsyncKeyState(VK_F7))
             bPressed = false;
 
         Sleep(33);

@@ -137,6 +137,7 @@ static const char* ExportSettings(HWND Owner)
         << "SquadFill " << (int)FConfiguration::bSquadFill << '\n'
         << "BotTeammates " << (int)FConfiguration::bBotTeammates << '\n'
         << "SniperNoSpread " << (int)FConfiguration::bSniperNoSpread << '\n'
+        << "GunsLessAccurate " << (int)FConfiguration::bGunsLessAccurate << '\n'
         << "LateGame " << (int)FConfiguration::bLateGame << '\n'
         << "AutoRestart " << (int)Admin::bAutoRestart << '\n'
         << "BotDifficulty " << FConfiguration::BotDifficulty << '\n'
@@ -210,6 +211,7 @@ static const char* ImportSettings(HWND Owner, bool bBeforeMatch)
     FConfiguration::SiphonAmount = Get("Siphon", FConfiguration::SiphonAmount, 0, 200);
     FConfiguration::MaxTickRate = Get("TickRate", FConfiguration::MaxTickRate, 30, 120);
     FConfiguration::bSniperNoSpread = Get("SniperNoSpread", FConfiguration::bSniperNoSpread, 0, 1) != 0;
+    FConfiguration::bGunsLessAccurate = Get("GunsLessAccurate", FConfiguration::bGunsLessAccurate, 0, 1) != 0;
     LootControl::Replace(Loot);
 
     return "Imported";
@@ -772,6 +774,7 @@ void GUI::Init()
                 Pickups.Free();
             }
             ImGui::Checkbox("100% sniper accuracy", &FConfiguration::bSniperNoSpread);
+            ImGui::Checkbox("1.6 gun accuracy", &FConfiguration::bGunsLessAccurate);
             DrawLootPool();
             break;
         case 4:

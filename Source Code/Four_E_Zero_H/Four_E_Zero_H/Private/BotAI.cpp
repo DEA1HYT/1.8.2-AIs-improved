@@ -196,6 +196,11 @@ namespace BotAI
     };
 
     static std::map<void*, FBotFireState> BotFire;
+    static std::set<void*> BotCrouchFiring;          // keyed by pawn
+
+    // Keyboard-and-mouse habits: a quick flick to check a side or behind while running, then back.
+    struct FBotGlance { int Next = 0; int Until = 0; double Want = 0.0; double Now = 0.0; };
+    static std::map<void*, FBotGlance> BotGlances;
 
     struct FBotReload
     {
@@ -7964,521 +7969,112 @@ namespace BotAI
         auto& Players = GameState->PlayerArray;
 
         static const std::vector<std::string> SpecialNames = {
-            "&darkBeast&",
-            "90cranker7",
-            "A Sweaty Dog",
-            "AboveMule633",
-            "AimLikeIdaho",
-            "AngryDuck51",
-            "AthenaOrApollo",
-            "AtTheBeach321",
-            "BagelBoy82",
-            "BatTacos",
-            "Beebitme",
-            "BellyFlop40",
-            "Blackjack31",
-            "BliceCake",
-            "BlinkImGone44",
-            "BoatingIsLife",
-            "BobDobaleena",
-            "BoldPrediction",
-            "BraddleRoyale80",
-            "BrainInvader",
-            "Brauny Banana",
-            "CactusDad80",
-            "ColonelChugJug",
-            "ConstantThorn",
-            "CrazyPea96",
-            "CrepeSalad",
-            "DoctorLobby92",
-            "DoubleDaring",
-            "DoubleDuel75",
-            "DoubleRainbow96",
-            "DrPlanet",
-            "DrumGunnar",
-            "ElPollo85",
-            "Discord.gg/4e0h",
-            "FlavorCaptain",
-            "FlimsyGoat",
-            "FlossPatrol82",
-            "Gatordile81",
-            "GetItGotItGood",
-            "GhostChicken12",
-            "GnomeRider16",
-            "Gooddoggo80",
-            "Goosezilla13",
-            "Grandma40",
-            "HashtagToad57",
-            "HeliumHog",
-            "HeyThereFriend81",
-            "Hoodwinked12",
-            "HotelBlankets",
-            "HowAreMy90s",
-            "iHazHighGround",
-            "JonseyForever35",
-            "JustABitEpic",
-            "KittyCat80",
-            "Kregore73",
-            "LetsBePals23",
-            "LewtGoblin7",
-            "LootTrooper51",
-            "LousyCentaur",
-            "LuckyNumber4279",
-            "McCucumber71",
-            "Meshuncle",
-            "MintElephant26",
-            "Mouthful95",
-            "N0nDa1ry",
-            "NotAPalidome",
-            "Number141",
-            "OldWaterBottle28",
-            "ParanoidCactus",
-            "PortableOx",
-            "PositiveFeels",
-            "PrancingPwnee",
-            "PrinceWombat",
-            "PurpleCrayon85",
-            "Mehmehmeh",
-            "QueenBeet74",
-            "SergentSummer",
-            "ShadowArrow58",
-            "Shepard52",
-            "ShieldHorse63",
-            "ShootyMcGee40",
-            "Neo_loves_overtonight",
-            "SilverySilver",
-            "SirTricksALot21",
-            "SoggyCookie26",
-            "SpiffyPowder6866",
-            "SteelGoose18",
-            "SweetPenguin16",
-            "TAgYOuRIt9",
-            "TheFreezer21",
-            "ThermalDragon39",
-            "TimeToGo80",
-            "TooManyBeets",
-            "WalkInThePark66",
-            "WildCactusBob",
-            "Wondertail",
-            "Yeetman57",
-            "AtomicPossum",
-            "BananaBandit77",
-            "CosmicBadger",
-            "DiscoLizard42",
-            "ElectricMoose",
-            "FancyRaccoon",
-            "GiantPanda88",
-            "HappyTurnip",
-            "IronOstrich",
-            "JellyfishKing",
-            "KillerToast",
-            "LazyRocket",
-            "MightyMuffin",
-            "NinjaSquid",
-            "AthenaFortPlayerController",
-            "OrangeLlama",
-            "PricklyPear55",
-            "QuickQuokka",
-            "RobotChicken",
-            "SneakyPigeon",
-            "TinyTornado",
-            "UltraWombat",
-            "VelvetShark",
-            "WaffleKnight",
-            "XenonTurtle",
-            "YellowYeti",
-            "ZanyZebra",
-            "AmberAxolotl",
-            "BlueberryBat",
-            "CrankyCrab",
-            "DizzyDolphin",
-            "EmberFox",
-            "FrostyFrog",
-            "Overtonight",
-            "GlowingGoat",
-            "HiddenHedgehog",
-            "IvoryIbis",
-            "JollyJaguar",
-            "KoalaKrusader",
-            "LunarLemur",
-            "MossyMole",
-            "NeonNewt",
-            "OceanOtter",
-            "PinkPenguin",
-            "QuietQuail",
-            "RedRaccoon",
-            "SilverSloth",
-            "TurboToucan",
-            "UrbanUmbreon",
-            "VioletVulture",
-            "WanderingWolf",
-            "XRayYak",
-            "YawningYak",
-            "ZippyZorua",
-            "AcornArmadillo",
-            "BouncyBeaver",
-            "CheerfulCheetah",
-            "DapperDingo",
-            "ElegantEmu",
-            "FuzzyFerret",
-            "GentleGiraffe",
-            "HumbleHippo",
-            "IcyIguana",
-            "JeffDaKiller",
-            "JazzyJackal",
-            "KindKangaroo",
-            "LuckyLynx",
-            "MerryMeerkat",
-            "NobleNarwhal",
-            "OddOcelot",
-            "PlayfulPanda",
-            "QuirkyQuoll",
-            "RowdyRhino",
-            "SleepySeal",
-            "TameTapir",
-            "UniqueUrial",
-            "VigilantVicuna",
-            "WiseWalrus",
-            "ZestyZebu",
-            "BraveBison",
-            "CleverCamel",
-            "DaringDeer",
-            "EagerEagle",
-            "CoffeeGuzzler38",
-            "FearlessFalcon",
-            "GallantGazelle",
-            "HonestHawk",
-            "InvincibleIbis",
-            "JoyfulJay",
-            "KeenKiwi",
-            "LoyalLion",
-            "MysticMoth",
-            "NimbleNumbat",
-            "OptimisticOwl",
-            "PatientParrot",
-            "RadiantRaven",
-            "SwiftSparrow",
-            "TrustyTiger",
-            "UpbeatUrchin",
-            "ValiantVulture",
-            "WildWoodpecker",
-            "XenialXerus",
-            "YoungYak",
-            "ZealousZebra",
-            "SoggyWaffle",
-            "CrispyBacon",
-            "JefferyEinstein.uasset",
-            "SpicyNoodle",
-            "FrozenPizza",
-            "MeltyCheese",
-            "CrunchyTaco",
-            "ButteryBiscuit",
-            "SaltyPretzel",
-            "SweetMuffin",
-            "SourLemon",
-            "TangyOrange",
-            "BitterMelon",
-            "SavorySteak",
-            "JuicyBurger",
-            "CreamySoup",
-            "ToastyBread",
-            "StickyRice",
-            "FluffyPancake",
-            "GummyBear",
-            "ChocolateMoose",
-            "VanillaYeti",
-            "StrawberrySlime",
-            "BlueberryBison",
-            "RaspberryRhino",
-            "BananaBoat",
-            "CherryBomb",
-            "GrapeApe",
-            "MangoMonkey",
-            "PeachPanda",
-            "PearParrot",
-            "PlumPuppy",
-            "KiwiKnight",
-            "LemonLlama",
-            "LimeLizard",
-            "MelonMan",
-            "OliveOtter",
-            "PapayaPirate",
-            "GuavaGoblin",
-            "FigFalcon",
-            "DateDragon",
-            "LarryFizzlepot 2.0",
-            "ApricotAngel",
-            "CoconutCrab",
-            "PecanPilot",
-            "WalnutWizard",
-            "AlmondArmadillo",
-            "CashewCoyote",
-            "PistachioPixie",
-            "HazelnutHawk",
-            "MacadamiaMole",
-            "PeanutPanda",
-            "CoffeeCat",
-            "TeaTiger",
-            "SodaShark",
-            "JuiceJaguar",
-            "MilkMoose",
-            "WaterWombat",
-            "FireFerret",
-            "EarthEmu",
-            "WindWolf",
-            "StormStag",
-            "ThunderTurtle",
-            "LightningLynx",
-            "SolarSquid",
-            "LunarLobster",
-            "StarfishSteve",
-            "GalaxyGoat",
-            "NebulaNewt",
-            "CometCrab",
-            "MeteorMoth",
-            "AsteroidApe",
-            "PlanetPigeon",
-            "OrbitOtter",
-            "RocketRaccoon",
-            "CometCoyote",
-            "GravityGoose",
-            "CosmoCat",
-            "AstroAnt",
-            "NovaNewt",
-            "QuasarQuail",
-            "PulsarPug",
-            "ShadowSheep",
-            "GhostGecko",
-            "DonaldMustardPlsComeBack",
-            "PhantomPanda",
-            "SpiritSparrow",
-            "HauntedHamster",
-            "SpookySquid",
-            "CreepyCrab",
-            "MysteriousMole",
-            "SecretSquirrel",
-            "HiddenHawk",
-            "SilentSnake",
-            "QuietQuokka",
-            "WhisperWolf",
-            "MurmurMoth",
-            "EchoEmu",
-            "BreezeBadger",
-            "FogFox",
-            "MistMoose",
-            "CloudCoyote",
-            "RainRaccoon",
-            "SunnySalamander",
-            "CloudyCat",
-            "WindyWeasel",
-            "RainyRabbit",
-            "SnowySeal",
-            "StormySwan",
-            "FoggyFerret",
-            "MistyMouse",
-            "DustyDingo",
-            "SandySquirrel",
-            "MuddyMule",
-            "RockyRaccoon",
-            "PebblePenguin",
-            "BoulderBear",
-            "CrystalCrab",
-            "DiamondDove",
-            "RubyRabbit",
-            "EmeraldEel",
-            "SapphireSnake",
-            "TopazTiger",
-            "BronzeBadger",
-            "SilverShark",
-            "GoldenGoose",
-            "PlatinumPanda",
-            "CopperCoyote",
-            "IronIguana",
-            "SteelSeal",
-            "TitaniumTurtle",
-            "ChromeChicken",
-            "NickelNewt",
-            "BrassBeaver",
-            "CobaltCat",
-            "ZincZebra",
-            "LeadLemur",
-            "MercuryMoth",
-            "NeonNarwhal",
-            "ArgonApe",
-            "HeliumHedgehog",
-            "OxygenOtter",
-            "CarbonCrab",
-            "PixelPanda",
-            "VectorVulture",
-            "MatrixMole",
-            "BinaryBear",
-            "CyberCat",
-            "DigitalDog",
-            "AnalogAnt",
-            "LaserLizard",
-            "PlasmaPig",
-            "QuantumQuail",
-            "NanoNewt",
-            "MicroMoose",
-            "SophieRain",
-            "MegaMoth",
-            "GigaGoat",
-            "TerraTiger",
-            "ByteBadger",
-            "DataDingo",
-            "CodeCoyote",
-            "GlitchGoose",
-            "BugBunny",
-            "AlphaAlpaca",
-            "BetaBadger",
-            "GammaGoose",
-            "DeltaDuck",
-            "EpsilonEmu",
-            "ZetaZebra",
-            "EtaEagle",
-            "ThetaTiger",
-            "IotaIbis",
-            "KappaKoala",
-            "LambdaLion",
-            "MuMoose",
-            "NuNewt",
-            "XiXerus",
-            "OmicronOwl",
-            "PiPanda",
-            "RhoRabbit",
-            "SigmaSnake",
-            "TauTurtle",
-            "UpsilonUrchin",
-            "PhiFox",
-            "ChiCheetah",
-            "PsiPenguin",
-            "OmegaOtter",
-            "PrimePanda",
-            "ZeroZebra",
-            "OneOtter",
-            "Four_E_Zero_H",
-            "TwoTiger",
-            "ThreeThrush",
-            "FourFox",
-            "FiveFalcon",
-            "SixSnake",
-            "SevenSeal",
-            "EightEagle",
-            "NineNewt",
-            "TenTurtle",
-            "ElevenEmu",
-            "TwelveToucan",
-            "LuckyLlama",
-            "HappyHippo",
-            "GrumpyGoat",
-            "SleepySloth",
-            "DopeyDog",
-            "BashfulBear",
-            "SneezySnake",
-            "DocDuck",
-            "HappyHawk",
-            "FunnyFox",
-            "SillySeal",
-            "CrazyCrab",
-            "WackyWombat",
-            "GoofyGoose",
-            "ClumsyCat",
-            "BouncyBear",
-            "JumpyJaguar",
-            "SkippySquid",
-            "HoppingHare",
-            "LeapingLizard",
-            "DashingDeer",
-            "PrancingPony",
-            "GallopingGoat",
-            "RunningRabbit",
-            "FlyingFish",
-            "SwimmingSwan",
-            "DivingDolphin",
-            "ClimbingCat",
-            "CrawlingCrab",
-            "SlitheringSnake",
-            "WaddlingWalrus",
-            "MarchingMoose",
-            "DancingDingo",
-            "SingingSparrow",
-            "HummingHawk",
-            "WhistlingWolf",
-            "LaughingLlama",
-            "SmilingSheep",
-            "WinkingWolf",
-            "BlinkingBat",
-            "StaringStag",
-            "GazingGoat",
-            "NinjaNarwhal",
-            "PiratePanda",
-            "VikingVulture",
-            "KnightKiwi",
-            "WizardWeasel",
-            "MageMoth",
-            "RogueRabbit",
-            "RangerRaccoon",
-            "ClericCat",
-            "DruidDuck",
-            "BardBadger",
-            "MonkMole",
-            "PaladinPug",
-            "WarlockWolf",
-            "SorcererSnake",
-            "AlchemistAnt",
-            "NecromancerNewt",
-            "SummonerSquid",
-            "ArcherArmadillo",
-            "HunterHawk",
-            "SamuraiSwan",
-            "CowboyCoyote",
-            "SheriffShark",
-            "DeputyDog",
-            "MarshalMoose",
-            "OutlawOtter",
-            "BanditBadger",
-            "RustlerRabbit",
-            "GunfighterGoose",
-            "SniperSparrow",
-            "ScoutSquirrel",
-            "MedicMoth",
-            "EngineerEmu",
-            "SoldierSnake",
-            "CaptainCrab",
-            "MajorMole",
-            "GeneralGoat",
-            "AdmiralApe",
-            "CommanderCat",
-            "SergeantSeal",
-            "DoctorDove",
-            "ProfessorPanda",
-            "TeacherTiger",
-            "StudentSquid",
-            "ScientistSnail",
-            "InventorIbis",
-            "ExplorerEel",
-            "AdventurerAnt",
-            "TravelerToucan",
-            "WandererWolf",
-            "DreamerDuck",
-            "ThinkerThrush",
-            "BuilderBear",
-            "MakerMoose",
-            "CrafterCrab",
-            "PainterPenguin",
-            "SingerSwan",
-            "DancerDeer",
-            "WriterWren",
-            "PlayerPanda",
-            "PrintHelloWorld",
-            "Alper is the goat",
+            "Jayden_07",
+            "liamk22",
+            "xNathanx",
+            "KyleB2004",
+            "ethan.r",
+            "Tyler_Reed",
+            "MasonPlayz",
+            "owen1234",
+            "Jxke",
+            "LucasW_",
+            "aidanmc99",
+            "BrodyH",
+            "Connor_J",
+            "loganp7",
+            "dylanfx",
+            "Caleb.M",
+            "noahgg",
+            "HunterT_",
+            "isaac_h",
+            "ryanoo7",
+            "ChaseD",
+            "mattyB_14",
+            "Zach_Attack17",
+            "joshua_lee",
+            "coleyy",
+            "AustinV",
+            "gavinr8",
+            "Blake2k",
+            "jordan_x",
+            "TristanQ",
+            "sean.m",
+            "nolan_14",
+            "Eli_Carter",
+            "maxwell03",
+            "devinn_",
+            "ItsMarcus",
+            "adam_w13",
+            "CarterJ_",
+            "wyatt2005",
+            "ImJustBen",
+            "sophiek",
+            "emma_r03",
+            "Liv_Grace",
+            "chloe.b",
+            "mia2k",
+            "ava_xo",
+            "hannahjay",
+            "Zoe_M22",
+            "lilyp_",
+            "grace.w",
+            "harryw_",
+            "jackm2006",
+            "OllieT",
+            "callum_98",
+            "ReeceB",
+            "alfie_07",
+            "georgeh1",
+            "Kacper_PL",
+            "lukas_de",
+            "mateo_gg",
+            "DiegoR_",
+            "hugo.fr",
+            "NiklasB",
+            "andre_br",
+            "santi07",
+            "kenji_t",
+            "minho_k",
+            "yusuf_a",
+            "omar.h",
+            "arjun_v",
+            "leon_x",
+            "FinnO",
+            "rory_mc",
+            "travis_k",
+            "brandonn",
+            "shane_o",
+            "coopr",
+            "Mitch_88",
+            "spencerv",
+            "drewski_",
+            "parker.j",
+            "rileyfn",
+            "Trent_W",
+            "jesse_d",
+            "kai_07",
+            "micah.s",
+            "grant_h",
+            "peyton_r",
+            "reid_c",
+            "dawson_q",
+            "colby_t",
+            "jared_n",
+            "derek_f",
+            "seth_p",
+            "wes_m",
+            "trey_b",
+            "brock_l",
+            "gage_s",
+            "tanner_y",
+            "bryce_k",
+            "dalton_z",
         };
 
         static std::vector<std::string> ActiveNames;
         static size_t ActiveNamesUsed = 0;
         static bool bActiveNamesReady = false;
-
-        static const char* AlwaysInTheLobby = "Alper is the goat";
 
         if (!bActiveNamesReady && !SpecialNames.empty())
         {
@@ -8492,13 +8088,8 @@ namespace BotAI
             const size_t Keep = ActiveNames.size() < 99 ? ActiveNames.size() : 99;
             ActiveNames.resize(Keep);
 
-            if (std::find(ActiveNames.begin(), ActiveNames.end(), std::string(AlwaysInTheLobby)) == ActiveNames.end() &&
-                !ActiveNames.empty())
-                ActiveNames[(size_t)(rand() % (int)ActiveNames.size())] = AlwaysInTheLobby;
-
             bActiveNamesReady = true;
-            LogLine("[NAMES] Picked %zu random names out of %zu for this match ('%s' is always one of them).",
-                ActiveNames.size(), SpecialNames.size(), AlwaysInTheLobby);
+            LogLine("[NAMES] Shuffled %zu player-style names for this match.", ActiveNames.size());
         }
 
         for (int i = 0; i < Players.Num(); i++)
@@ -8518,6 +8109,13 @@ namespace BotAI
                 continue;
 
             std::string NewName;
+            static bool bBarryNamed = false;
+            if (!bBarryNamed)
+            {
+                bBarryNamed = true;
+                NewName = "Burst AR Barry";
+            }
+            else
             {
                 size_t idx = ActiveNamesUsed % ActiveNames.size();
                 size_t pass = ActiveNamesUsed / ActiveNames.size();
@@ -14852,7 +14450,24 @@ namespace BotAI
             BotStuckCheck(Pawn, Body, Loc, Mode);
 
         const FRotator Aim = Controller->GetControlRotation();
-        const uint32 View = ((uint32)CompressAxis(Aim.Yaw) << 16) | (uint32)CompressAxis(Aim.Pitch);
+
+        auto& Glance = BotGlances[(void*)Pawn];
+        const bool bRunning = Mode == 1 && (AX != 0.0 || AY != 0.0) && !BotFire.count(Pawn) && !BotShotAim.count((void*)Pawn);
+        if (!bRunning)
+            Glance.Until = 0;
+        else if (GStormTick >= Glance.Next)
+        {
+            const double Side = (rand() % 2) ? 1.0 : -1.0;
+            Glance.Want = Side * ((rand() % 6) == 0 ? 165.0 : 35.0 + (rand() % 70));
+            Glance.Until = GStormTick + 8 + rand() % 16;
+            Glance.Next = Glance.Until + 60 + rand() % 180;
+        }
+        // Fast at the start and settling at the end, like a mouse flick.
+        Glance.Now += ((GStormTick < Glance.Until ? Glance.Want : 0.0) - Glance.Now) * 0.35;
+        if (!bRunning)
+            Glance.Now = 0.0;
+
+        const uint32 View = ((uint32)CompressAxis(Aim.Yaw + Glance.Now) << 16) | (uint32)CompressAxis(Aim.Pitch);
 
         Body.Clock += (Dt > 0.125f) ? 0.125f : Dt;
 
@@ -14903,7 +14518,8 @@ namespace BotAI
         ClientLoc[2] = 3.f;
 
         const bool bHidden = BotCamps.count((void*)Pawn) && BotCamps[(void*)Pawn].bSettled;
-        Params[GSM_Flags] = bHidden ? 2 : 0;   // 2 = wants to crouch
+        const bool bCrouchShot = BotCrouchFiring.count((void*)Pawn) && AX == 0.0 && AY == 0.0;
+        Params[GSM_Flags] = (bHidden || bCrouchShot) ? 2 : 0;   // 2 = wants to crouch
         Params[GSM_Roll] = 0;
         *(uint32*)(Params + GSM_View) = View;
         Params[GSM_Mode] = Mode;
@@ -15383,6 +14999,72 @@ namespace BotAI
     static int GBotsArmed = 0;
 
     // Bots hold their pickaxe until they have a gun, then take out the best gun they carry.
+    // ---- Burst AR Barry: the first bot named, and he only carries the blue burst rifle ----
+    static const char* kBarryName = "Burst AR Barry";
+
+    static const UFortItemDefinition* BarryGun()
+    {
+        static const UFortItemDefinition* Gun = nullptr;
+        if (!Gun)
+            Gun = FindObject<UFortItemDefinition>(L"/Game/Athena/Items/Weapons/WID_Assault_SemiAuto_Athena_R_Ore_T03.WID_Assault_SemiAuto_Athena_R_Ore_T03");
+        return Gun;
+    }
+
+    static bool IsBarry(AFortPlayerControllerAthena* Controller)
+    {
+        auto Found = AssignedBotNames.find((void*)Controller);
+        return Found != AssignedBotNames.end() && Found->second == kBarryName;
+    }
+
+    // Gives him the rifle if he lacks it and keeps it in his hands.
+    static bool KeepBarryArmed(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PlayerState, AFortPlayerPawnAthena* Pawn)
+    {
+        auto Def = BarryGun();
+        auto Inventory = Controller->WorldInventory;
+        if (!Def || !Inventory)
+            return false;
+
+        if (BotHoldingGun(Pawn) && (const UFortItemDefinition*)((AFortWeapon*)Pawn->CurrentWeapon)->WeaponData == Def)
+        {
+            BotWeapons[(void*)PlayerState] = Def;
+            BotWeaponClipSize[(void*)PlayerState] = BotGunMagazine(Def);
+            return true;
+        }
+
+        FGuid Guid{};
+        bool bHas = false;
+        auto& Entries = Inventory->Inventory.ReplicatedEntries;
+        for (int e = 0; e < Entries.Num() && !bHas; e++)
+        {
+            auto& Entry = Entries.Get(e, FFortItemEntry::Size());
+            if (Entry.ItemDefinition == Def)
+            {
+                Guid = Entry.ItemGuid;
+                bHas = true;
+            }
+        }
+
+        if (!bHas)
+        {
+            auto Item = Inventory->GiveItem(Def, 1, BotGunMagazine(Def));
+            if (!Item || !Item->HasItemEntry() || !FFortItemEntry::HasItemGuid())
+                return false;
+
+            Guid = Item->ItemEntry.ItemGuid;
+            GiveBotSpareRounds(Inventory, Def);
+        }
+
+        auto WeaponDef = Def->Cast<UFortWeaponItemDefinition>();
+        if (!WeaponDef)
+            return false;
+
+        Pawn->EquipWeaponDefinition(WeaponDef, Guid);
+        BotWeapons[(void*)PlayerState] = Def;
+        BotInventories[(void*)PlayerState] = Inventory;
+        BotWeaponClipSize[(void*)PlayerState] = BotGunMagazine(Def);
+        return true;
+    }
+
     static void ArmLandedBots(UWorld* World, AFortGameStateAthena* GameState)
     {
         if (!bBusDeparted || !World || !GameState || !GameState->HasPlayerArray())
@@ -15405,6 +15087,9 @@ namespace BotAI
                 continue;
 
             if (BotBreakActive(Pawn) || BotIsHealing(Pawn))
+                continue;
+
+            if (IsBarry(Controller) && KeepBarryArmed(Controller, PlayerState, Pawn))
                 continue;
 
             if (BotHoldingGun(Pawn))
@@ -17221,7 +16906,7 @@ namespace BotAI
     static void SwitchGunForRange(AFortPlayerPawnAthena* Pawn, AFortPlayerControllerAthena* Controller,
         AFortPlayerStateAthena* PlayerState, double Distance, int TickNow)
     {
-        if (!Pawn || !Controller || !PlayerState)
+        if (!Pawn || !Controller || !PlayerState || IsBarry(Controller))
             return;
 
         auto Inventory = Controller->WorldInventory;
@@ -17577,7 +17262,7 @@ namespace BotAI
 
         if (It->second.Mode != 2 && Pawn->K2_GetActorLocation().Z - BotHalfHeight(Pawn) > It->second.BaseZ + 400.0)
             BotGoDown[(void*)Pawn] = It->second.BaseZ;
-        It->second.NextTryTick = GStormTick + 120;   // 4 s before it may start another
+        It->second.NextTryTick = GStormTick + 60;   // 2 s before it may start another
 
         auto Body = BotBodies.find((void*)Pawn);
         if (Body != BotBodies.end())
@@ -17735,7 +17420,8 @@ namespace BotAI
         // ---------------- not building yet: should it start? ----------------
         if (!F.bActive)
         {
-            if (GStormTick < F.NextTryTick)
+            // Getting shot skips the usual wait, so cover goes up straight away.
+            if (GStormTick < F.NextTryTick && !(SinceHit < 8 && F.NextTryTick - GStormTick <= 60))
                 return false;
 
             F.NextTryTick = GStormTick + 60;
@@ -17768,7 +17454,7 @@ namespace BotAI
             // Stupid and Bad never build; above that, how eagerly depends on the slider
             static const int BuildChance[6] = { 0, 0, 70, 85, 100, 100 };
             const int Chance = BuildChance[FConfiguration::BotDifficulty];
-            if (Chance == 0 || (!bUnderFire && rand() % 100 >= Chance))
+            if (Chance == 0 || (!bUnderFire && !bEnemyAbove && rand() % 100 >= Chance))
                 return false;
 
             ResolveBuildSets();
@@ -17803,7 +17489,8 @@ namespace BotAI
             F.Tile = FVector(SnapTile(Loc.X - 256.0) + 256.0, SnapTile(Loc.Y - 256.0) + 256.0, 0.0);
             F.BaseZ = floor((Feet + 96.0) / kFloor) * kFloor;
 
-            if (Life < 30.f)
+            // Low, or hurt and fancying a reset: box up, heal, then edit a window to shoot from.
+            if (Life < 30.f || (bUnderFire && Life < 80.f && Flat >= kBuildCloseRange && rand() % 100 < 40))
                 F.Mode = 2;
             else if (Flat < kBuildCloseRange)
                 F.Mode = 3;
@@ -20067,7 +19754,8 @@ namespace BotAI
                             if (MovingFactor > 1.0) MovingFactor = 1.0;
                         }
 
-                        const double Spread = (0.5 + (1.0 - Hit) * 3.0) * (1.0 + Far) *
+                        const double Spread = (BotCrouchFiring.count((void*)Pawn) ? 0.6 : 1.0) *
+                            (0.5 + (1.0 - Hit) * 3.0) * (1.0 + Far) *
                             (1.0 + MovingFactor * (double)FConfiguration::BotAimMovingPenalty);
 
                         // every 12-30 ticks the bot drifts towards a new "slightly off" point
@@ -20172,6 +19860,8 @@ namespace BotAI
                         BotShotAim.erase((void*)Pawn);
                     }
 
+                    BotCrouchFiring.erase((void*)Pawn);
+
                     const bool bBuilding = TickBotBuildFight(Controller, PlayerState, Pawn, Target, MyLoc, Flat, bTargetVisible);
 
                     if (bBuilding || bOnSkybase)
@@ -20262,10 +19952,9 @@ namespace BotAI
                             ChaseCheckTick[Pawn] = reportCounter_forDir;
                         }
                     }
-                    else if (Flat > 1.0 && ((HeldKind == BotGun_Sniper && Flat < 2500.0) ||
-                        (FConfiguration::BotDifficulty >= 2 && (HeldKind == BotGun_Rifle || HeldKind == BotGun_Pistol) && Flat > 600.0)))
+                    else if (Flat > 1.0 && HeldKind == BotGun_Sniper && Flat < 2500.0)
                     {
-                        // sniper caught close: back off. Rifle / pistol at its range: strafe.
+                        // sniper caught close: back off.
                         BotStoppedForFight.erase((void*)Pawn);
 
                         auto Moved = BotCombatTick.find(Pawn);
@@ -20274,21 +19963,39 @@ namespace BotAI
                             BotCombatTick[Pawn] = reportCounter_forDir;
 
                             FVector Goal = MyLoc;
-
-                            if (HeldKind == BotGun_Sniper)
-                            {
-                                Goal.X -= tdx / Flat * 1200.0;
-                                Goal.Y -= tdy / Flat * 1200.0;
-                            }
-                            else
-                            {
-                                const double Way = (rand() % 2) ? 1.0 : -1.0;
-                                Goal.X += -tdy / Flat * 450.0 * Way;
-                                Goal.Y += tdx / Flat * 450.0 * Way;
-                            }
-
+                            Goal.X -= tdx / Flat * 1200.0;
+                            Goal.Y -= tdy / Flat * 1200.0;
                             BotMoveTo(AIController, Pawn, Goal, 100.f);
                         }
+                    }
+                    // Stand and crouch for part of the fight (tighter shots), side step for the rest.
+                    else if (FConfiguration::BotDifficulty >= 2 && Flat > 300.0 &&
+                        !(Flat > 700.0 && (reportCounter_forDir / 45 + (int)(BotPersonalSeed((void*)Pawn) % 7)) % 3 == 0))
+                    {
+                        BotStoppedForFight.erase((void*)Pawn);
+
+                        static std::map<void*, int> NextStep;
+                        static std::map<void*, double> StepWay;
+                        if (reportCounter_forDir >= NextStep[Pawn])
+                        {
+                            NextStep[Pawn] = reportCounter_forDir + 12 + rand() % 28;
+
+                            // Mostly A then D then A, with the odd repeat so it can't be read.
+                            double& Way = StepWay[Pawn];
+                            Way = Way == 0.0 ? 1.0 : ((rand() % 5) ? -Way : Way);
+
+                            const double Wide = 220.0 + (rand() % 250);
+                            FVector Goal = MyLoc;
+                            Goal.X += -tdy / Flat * Wide * Way;
+                            Goal.Y += tdx / Flat * Wide * Way;
+                            BotMoveTo(AIController, Pawn, Goal, 60.f);
+                        }
+                    }
+                    else if (FConfiguration::BotDifficulty >= 2 && Flat > 700.0 && bTargetVisible)
+                    {
+                        BotCrouchFiring.insert((void*)Pawn);
+                        if (!GStopFaulted && BotStoppedForFight.insert((void*)Pawn).second)
+                            BotStopWalkingGuarded(AIController);
                     }
                     else if (!GStopFaulted && BotStoppedForFight.insert((void*)Pawn).second)
                     {
@@ -20440,6 +20147,7 @@ namespace BotAI
 
             if (!bInCombat)
             {
+                BotCrouchFiring.erase((void*)Pawn);
                 StopBuildFight(Pawn);
                 auto FireIt = BotFire.find(Pawn);
                 if (FireIt != BotFire.end())

@@ -41,7 +41,7 @@ namespace LootControl
     using FRates = std::map<std::string, FItem>;
 
     // One "ItemID rate rate rate rate rate" line.
-    inline void ReadLine(std::istream& Stream, FRates& Into)
+    inline void ParseRateLine(std::istream& Stream, FRates& Into)
     {
         FItem Item;
         Stream >> Item.Id;

@@ -1498,6 +1498,7 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
 
             auto Health = KillerPawn->GetHealth();
             auto Shield = KillerPawn->GetShield();
+            const float OldShield = (float)Shield;
             float Remaining = (float)FConfiguration::SiphonAmount;
 
             if (Health < 100.f)
@@ -1515,7 +1516,7 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
             }
 
             KillerPawn->SetHealth(Health);
-            KillerPawn->SetShield(Shield);
+            BotAI::GiveShield(KillerPawn, OldShield, (float)Shield);
         }
 
         if (VersionInfo.FortniteVersion < 6)

@@ -163,6 +163,7 @@ namespace BotAI
 
     static int GiveBotLootpoolKit(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PlayerState);
     static void NoteFixedBotKit(AFortPlayerStateAthena* PlayerState, const char* Why);
+    static void ForceShield(AFortPlayerPawnAthena* Pawn, float OldShield, float NewShield);
     static std::string GiveBotSpareRounds(AFortInventory* Inventory, const UFortItemDefinition* Gun);
 
     static std::set<void*> LoadoutGiven;
@@ -6527,6 +6528,7 @@ namespace BotAI
                 {
                     float Health = KillerPawn->GetHealth();
                     float Shield = KillerPawn->GetShield();
+                    const float OldShield = Shield;
                     float Remaining = (float)FConfiguration::SiphonAmount;
 
                     if (Health < 100.f)
@@ -6545,7 +6547,7 @@ namespace BotAI
                     }
 
                     KillerPawn->SetHealth(Health);
-                    KillerPawn->SetShield(Shield);
+                    ForceShield(KillerPawn, OldShield, Shield);
                 }
             }
 
@@ -21367,6 +21369,17 @@ namespace BotAI
 
 namespace BotAI
 {
+    void GiveShield(AFortPlayerPawnAthena* Pawn, float OldShield, float NewShield)
+    {
+        if (Pawn && fabsf(NewShield - OldShield) > 0.001f)
+            ForceShield(Pawn, OldShield, NewShield);
+    }
+
+    void Note(const char* Text)
+    {
+        LogLine("%s", Text);
+    }
+
     std::string DisplayName(AFortPlayerStateAthena* PlayerState)
     {
         return SafeNameOf(PlayerState);

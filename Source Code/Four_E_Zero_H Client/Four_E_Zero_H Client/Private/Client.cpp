@@ -2090,6 +2090,8 @@ static void DumpCardMaterials(std::wofstream& Out)
             continue;
 
         const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        if (Class == L"Font")
+            Out << L"FONT " << WideObjectName(Object) << L"\n";
         if (Class != L"MaterialInstanceDynamic" && Class != L"MaterialInstanceConstant")
             continue;
 
@@ -2409,7 +2411,12 @@ static std::wstring AccountIdOf(const UObject* PlayerState)
 static void SetBurbankFont(UObject* TextBlock)
 {
     static UObject* Burbank = nullptr;
-    if (!Burbank)
+    static ULONGLONG LastSearch = 0;
+    const ULONGLONG Now = GetTickCount64();
+
+    if (!Burbank && (!LastSearch || Now - LastSearch >= 2000))
+    {
+        LastSearch = Now;
         for (int i = 0; i < TUObjectArray::Num(); i++)
         {
             auto Object = TUObjectArray::GetObjectByIndex(i);
@@ -2417,20 +2424,30 @@ static void SetBurbankFont(UObject* TextBlock)
                 continue;
 
             const std::wstring Name = Lowered(WideObjectName(Object));
-            if (Name.find(L"burbankbig") == std::wstring::npos)
+            if (Name.find(L"burbank") == std::wstring::npos)
                 continue;
 
-            Burbank = (UObject*)Object;
-            if (Name.find(L"black") != std::wstring::npos)
+            // Burbank Big if there is one, any other Burbank only until then.
+            if (!Burbank || Name.find(L"burbankbig") != std::wstring::npos)
+                Burbank = (UObject*)Object;
+            if (Name.find(L"burbankbig") != std::wstring::npos)
                 break;
         }
+    }
 
     static auto Info = FindStruct("SlateFontInfo");
+    static auto Outline = FindStruct("FontOutlineSettings");
     const int32 Offset = ReflectedOffset(TextBlock, "Font");
     auto Function = TextBlock->GetFunction("SetFont");
-    const uint32 FontObject = Info ? Info->GetOffset("FontObject") : (uint32)-1;
-    const uint32 Typeface = Info ? Info->GetOffset("TypefaceFontName") : (uint32)-1;
-    if (!Burbank || Offset < 0 || !Function || FontObject == (uint32)-1)
+    if (!Burbank || !Info || !Outline || Offset < 0 || !Function)
+        return;
+
+    const uint32 FontObject = Info->GetOffset("FontObject");
+    const uint32 FontMaterial = Info->GetOffset("FontMaterial");
+    const uint32 Typeface = Info->GetOffset("TypefaceFontName");
+    const uint32 OutlineSettings = Info->GetOffset("OutlineSettings");
+    const uint32 OutlineSize = Outline->GetOffset("OutlineSize");
+    if (FontObject == (uint32)-1 || OutlineSettings == (uint32)-1 || OutlineSize == (uint32)-1)
         return;
 
     const int32 Size = Info->GetPropertiesSize();
@@ -2438,9 +2455,24 @@ static void SetBurbankFont(UObject* TextBlock)
     if (Size <= 0 || Size > (int32)sizeof(Params))
         return;
 
-    // Keeps the size and outline the HUD already uses; only the typeface changes.
+    // No drop shadow either, which can pass for an outline.
+    const int32 Shadow = ReflectedOffset(TextBlock, "ShadowColorAndOpacity");
+    if (Shadow >= 0 && *(float*)((uint8*)TextBlock + Shadow + 12) != 0.f)
+        if (auto SetShadow = TextBlock->GetFunction("SetShadowColorAndOpacity"))
+        {
+            float Clear[4] = {};
+            TextBlock->ProcessEvent((UFunction*)SetShadow, Clear);
+        }
+
+    // Called every tick, so leave it alone while it is still right.
     memcpy(Params, (uint8*)TextBlock + Offset, Size);
+    if (*(UObject**)(Params + FontObject) == Burbank && *(int32*)(Params + OutlineSettings + OutlineSize) == 0)
+        return;
+
     *(UObject**)(Params + FontObject) = Burbank;
+    *(int32*)(Params + OutlineSettings + OutlineSize) = 0;
+    if (FontMaterial != (uint32)-1)
+        *(UObject**)(Params + FontMaterial) = nullptr;
     if (Typeface != (uint32)-1)
         memset(Params + Typeface, 0, 8);
 
@@ -2530,7 +2562,6 @@ static void FindNamePanel(const std::wstring& Name)
         }
     }
 
-    const bool bNew = Text.Object != GPanelName.Object;
     GPanelName = Text;
     // Your own pictures go, and the whole of every other entry: those names are listed under yours.
     GPanelHidden.clear();
@@ -2538,9 +2569,6 @@ static void FindNamePanel(const std::wstring& Name)
         for (auto& [Entry, Part] : Parts)
             if (Part.first || Entry != Panel)
                 GPanelHidden.push_back(Part.second);
-
-    if (bNew && GPanelName.Object)
-        SetBurbankFont(GPanelName.Object);
 }
 
 static void NamePanelTick(ULONGLONG Now)
@@ -2580,6 +2608,9 @@ static void NamePanelTick(ULONGLONG Now)
     // Applied again and again, because the HUD writes the plain name and shows the bars again.
     if (auto Function = GPanelName.Object->GetFunction("SetText"))
         GPanelName.Object->ProcessEvent((UFunction*)Function, &WantedText);
+
+    // Checked every time too, because the HUD can put its own text style back.
+    SetBurbankFont(GPanelName.Object);
 
     for (auto& Part : GPanelHidden)
     {

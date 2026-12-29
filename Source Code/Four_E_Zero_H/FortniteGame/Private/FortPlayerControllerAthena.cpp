@@ -1,4 +1,4 @@
-#include "../../pch.h"
+#include "pch.h"
 #include "../Public/FortCheatManager.h"
 #include "../Public/FortInventory.h"
 #include "../Public/FortPlayerPawnAthena.h"

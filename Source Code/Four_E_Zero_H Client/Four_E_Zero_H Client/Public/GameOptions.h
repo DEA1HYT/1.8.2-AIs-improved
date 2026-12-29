@@ -19,6 +19,7 @@ namespace GameOptions
     inline std::atomic<int> EditHoldMs{ 0 };
     inline std::atomic<bool> bBuilderPro{ false };
     inline std::atomic<bool> bAutoMaterial{ false };
+    inline std::atomic<bool> bTurboBuild{ false };   // also toggled by F7
     inline std::atomic<int> EditButton{ 0 };         // index into EditButtons
     inline HWND Menu = nullptr;
 
@@ -151,6 +152,7 @@ namespace GameOptions
         EditHoldMs = Read(L"EditHoldMs");
         bBuilderPro = Read(L"BuilderPro") != 0;
         bAutoMaterial = Read(L"AutoMaterial") != 0;
+        bTurboBuild = Read(L"TurboBuild") != 0;
         const int Button = Read(L"EditButton");
         EditButton = (Button >= 0 && Button < EditButtonCount) ? Button : 0;
     }
@@ -169,6 +171,7 @@ namespace GameOptions
         Write(L"BuilderPro", bBuilderPro);
         Write(L"EditButton", EditButton);
         Write(L"AutoMaterial", bAutoMaterial);
+        Write(L"TurboBuild", bTurboBuild);
     }
 
     // Sprinting is done by holding Left Shift for the player.
@@ -205,6 +208,7 @@ namespace GameOptions
         if (bShow)
         {
             Game = GetForegroundWindow();
+            CheckDlgButton(Menu, 10, bTurboBuild ? BST_CHECKED : BST_UNCHECKED);   // F7 may have changed it
             ShowWindow(Menu, SW_SHOW);
             SetForegroundWindow(Menu);
             ClipCursor(nullptr);
@@ -238,6 +242,7 @@ namespace GameOptions
             else if (Id == 6) RunHudDump();
             else if (Id == 8) RunAimDump();
             else if (Id == 9) bAutoMaterial = Checked();
+            else if (Id == 10) bTurboBuild = Checked();
             else if (Id == 7 && HIWORD(WParam) == CBN_SELCHANGE)
             {
                 const auto Picked = SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
@@ -273,7 +278,7 @@ namespace GameOptions
         RegisterClassW(&Class);
 
         Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F3)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 400, nullptr, nullptr, Class.hInstance, nullptr);
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 428, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -295,18 +300,19 @@ namespace GameOptions
         Box(L"Sprint by default", 68, 3, bSprintByDefault);
         Box(L"Builder Pro (controller)", 96, 5, bBuilderPro);
         Box(L"Auto material change", 124, 9, bAutoMaterial);
-        Add(L"STATIC", L"Edit hold time", 0, 160, 18, 0);
+        Box(L"Turbo building (F7)", 152, 10, bTurboBuild);
+        Add(L"STATIC", L"Edit hold time", 0, 188, 18, 0);
 
-        Add(L"STATIC", L"Controller edit button (with hold time)", 0, 212, 18, 0);
-        HWND Buttons = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 232, 200, 7);
+        Add(L"STATIC", L"Controller edit button (with hold time)", 0, 240, 18, 0);
+        HWND Buttons = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 260, 200, 7);
         for (int i = 0; i < EditButtonCount; i++)
             SendMessageW(Buttons, CB_ADDSTRING, 0, (LPARAM)EditButtonNames[i]);
         SendMessageW(Buttons, CB_SETCURSEL, EditButton, 0);
 
-        Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 270, 28, 6);
-        Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 306, 28, 8);
+        Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 298, 28, 6);
+        Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 334, 28, 8);
 
-        HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 180, 160, 4);
+        HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 208, 160, 4);
         int Selected = 0;
         for (int i = 0; i < 5; i++)
         {

@@ -4,11 +4,9 @@
 #include <atomic>
 #include <string>
 #include <Xinput.h>
-#include <commctrl.h>
 #include <shlobj.h>
 
 #pragma comment(lib, "user32.lib")
-#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "xinput9_1_0.lib")
@@ -23,16 +21,6 @@ namespace GameOptions
     inline std::atomic<bool> bAutoMaterial{ false };
     inline std::atomic<int> EditButton{ 0 };         // index into EditButtons
     inline HWND Menu = nullptr;
-    inline std::atomic<bool> bEditOnRelease{ true };   // edit and reset on release
-    inline std::atomic<bool> bPotato{ false };
-    inline std::atomic<int> PotatoPercent{ 50 };       // 3D resolution while potato graphics is on
-    inline HWND PotatoLabel = nullptr;
-
-    inline void ShowPotatoPercent()
-    {
-        const std::wstring Text = L"Potato resolution: " + std::to_wstring(PotatoPercent.load()) + L"%";
-        SetWindowTextW(PotatoLabel, Text.c_str());
-    }
 
     // Buttons that can be the controller edit button when there is a hold time.
     inline constexpr WORD EditButtons[] = { XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_GAMEPAD_A,
@@ -44,20 +32,6 @@ namespace GameOptions
     inline int (*DumpHud)(const wchar_t* Path) = nullptr;
 
     inline int (*DumpAim)(const wchar_t* Path) = nullptr;
-
-    inline int (*DumpLayout)(const wchar_t* Path) = nullptr;
-
-    inline void RunLayoutDump()
-    {
-        wchar_t Desktop[MAX_PATH] = L".";
-        SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, Desktop);
-        const std::wstring Path = std::wstring(Desktop) + L"\\FourEZeroH_layout.txt";
-
-        const int Lines = DumpLayout ? DumpLayout(Path.c_str()) : -1;
-        const std::wstring Text = Lines < 0 ? L"The list could not be written to:\n" + Path
-            : L"Wrote " + std::to_wstring(Lines) + L" lines to:\n" + Path;
-        MessageBoxW(Menu, Text.c_str(), L"Controller layout list", MB_OK | MB_TOPMOST);
-    }
 
     inline void RunAimDump()
     {
@@ -87,13 +61,6 @@ namespace GameOptions
     inline std::atomic<ULONGLONG> TapUntil{ 0 };     // a short edit-button press is handed back to the game
     inline std::atomic<WORD> TapButton{ 0 };
 
-    // Which device the player touched last. No keyboard or mouse input is faked while it is the controller,
-    // because that makes the game switch over to keyboard and mouse.
-    inline std::atomic<bool> bPadActive{ false };
-    inline std::atomic<ULONGLONG> LastPadInput{ 0 };
-    inline std::atomic<int> Sprinting{ -1 };          // 1 yes, 0 no, -1 unknown; written by the game thread
-    inline std::atomic<ULONGLONG> FireUntil{ 0 };     // build immediately on controller: a short RT press
-
     // The game's XInputGetState, once hooked.
     using FGetPad = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
     inline FGetPad GetPadOG = nullptr;
@@ -113,13 +80,6 @@ namespace GameOptions
         return bHide;
     }
 
-    inline bool GameIsForegroundNow()
-    {
-        DWORD Pid = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &Pid);
-        return Pid == GetCurrentProcessId();
-    }
-
     // Our controller layout: the game never sees the controls that we act on ourselves.
     inline DWORD WINAPI GetPadHook(DWORD User, XINPUT_STATE* Pad)
     {
@@ -128,39 +88,19 @@ namespace GameOptions
             return Result;
 
         auto& Game = Pad->Gamepad;
-
-        // Controller auto run: hold L3, and press it again if the sprint has dropped.
-        const bool bRun = (bAutoRun || bSprintByDefault) && bPadActive && Game.sThumbLY > 24000 &&
-                          Game.bLeftTrigger < 30 && Game.bRightTrigger < 30 && GameIsForegroundNow();
-        static bool bLT = false, bRT = false, bLB = false, bRB = false, bEdit = false, bDL = false;
+        static bool bLT = false, bRT = false, bLB = false, bRB = false, bEdit = false;
         const bool bBuild = bBuilderPro && bInBuild;
 
-        // While building, LT never switches material.
-        if (Hide(bInBuild, Game.bLeftTrigger > 0, bLT)) Game.bLeftTrigger = 0;
+        if (Hide(bBuild, Game.bLeftTrigger > 0, bLT)) Game.bLeftTrigger = 0;
         if (Hide(bBuild, Game.bRightTrigger > 0, bRT)) Game.bRightTrigger = 0;
         if (Hide(bBuild, (Game.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, bLB)) Game.wButtons &= ~XINPUT_GAMEPAD_LEFT_SHOULDER;
         if (Hide(bBuild, (Game.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, bRB)) Game.wButtons &= ~XINPUT_GAMEPAD_RIGHT_SHOULDER;
-
-        // D-pad left switches material instead: the game is told LT was pressed.
-        // Builder Pro does its own switching in BuildExtrasTick.
-        const bool bLeft = (Game.wButtons & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
-        if (!bBuilderPro && Hide(bInBuild, bLeft, bDL))
-        {
-            Game.wButtons &= ~XINPUT_GAMEPAD_DPAD_LEFT;
-            if (bInBuild && bLeft)
-                Game.bLeftTrigger = 255;
-        }
 
         const WORD Edit = EditButtons[EditButton];
         if (Hide(bOwnEdit, (Game.wButtons & Edit) != 0, bEdit)) Game.wButtons &= ~Edit;
 
         if (GetTickCount64() < TapUntil)
             Game.wButtons |= TapButton;
-
-        if (bRun && !(Sprinting == 0 && GetTickCount64() % 600 < 100))
-            Game.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
-        if (GetTickCount64() < FireUntil)
-            Game.bRightTrigger = 255;
 
         return Result;
     }
@@ -213,10 +153,6 @@ namespace GameOptions
         bAutoMaterial = Read(L"AutoMaterial") != 0;
         const int Button = Read(L"EditButton");
         EditButton = (Button >= 0 && Button < EditButtonCount) ? Button : 0;
-        bEditOnRelease = GetPrivateProfileIntW(L"Options", L"EditOnRelease", 1, Path.c_str()) != 0;
-        bPotato = Read(L"Potato") != 0;
-        const int Percent = (int)GetPrivateProfileIntW(L"Options", L"PotatoPercent", 50, Path.c_str());
-        PotatoPercent = (Percent >= 25 && Percent <= 100) ? Percent : 50;
     }
 
     inline void Save()
@@ -233,42 +169,33 @@ namespace GameOptions
         Write(L"BuilderPro", bBuilderPro);
         Write(L"EditButton", EditButton);
         Write(L"AutoMaterial", bAutoMaterial);
-        Write(L"EditOnRelease", bEditOnRelease);
-        Write(L"Potato", bPotato);
-        Write(L"PotatoPercent", PotatoPercent);
     }
 
-    inline void DeviceTick()
+    // Sprinting is done by holding Left Shift for the player.
+    inline void SprintTick()
     {
-        if (!GameIsForeground())
-            return;
+        static bool bHolding = false;
+        bool bWant = false;
 
-        XINPUT_STATE Pad{};
-        if (ReadPad(Pad))
+        if (GameIsForeground())
         {
-            auto& P = Pad.Gamepad;
-            auto Moved = [](SHORT Value) { return Value > 12000 || Value < -12000; };
-            if (P.wButtons || P.bLeftTrigger > 30 || P.bRightTrigger > 30 ||
-                Moved(P.sThumbLX) || Moved(P.sThumbLY) || Moved(P.sThumbRX) || Moved(P.sThumbRY))
-            {
-                bPadActive = true;
-                LastPadInput = GetTickCount64();
-                return;
-            }
+            if (bSprintByDefault && (GetAsyncKeyState('W') & 0x8000))
+                bWant = true;
+
+            XINPUT_STATE Pad{};
+            if (bAutoRun && ReadPad(Pad) && Pad.Gamepad.sThumbLY > 24000)
+                bWant = true;
         }
 
-        // Keep controller mode through brief neutral frames. This prevents incidental
-        // keyboard state or a short pause between stick movements from stealing focus.
-        if (bPadActive && GetTickCount64() - LastPadInput.load() < 1000)
+        if (bWant == bHolding)
             return;
 
-        // Only real, currently-held keyboard/mouse input can select that device.
-        for (int Key = 1; Key < 0xC3; Key++)
-            if (GetAsyncKeyState(Key) & 0x8000)
-            {
-                bPadActive = false;
-                return;
-            }
+        INPUT Input{};
+        Input.type = INPUT_KEYBOARD;
+        Input.ki.wScan = 0x2A; // Left Shift
+        Input.ki.dwFlags = KEYEVENTF_SCANCODE | (bWant ? 0 : KEYEVENTF_KEYUP);
+        SendInput(1, &Input, sizeof(Input));
+        bHolding = bWant;
     }
 
     inline void ShowMenu(bool bShow)
@@ -299,14 +226,6 @@ namespace GameOptions
             return 0;
         }
 
-        if (Message == WM_HSCROLL && LParam)
-        {
-            PotatoPercent = (int)SendMessageW((HWND)LParam, TBM_GETPOS, 0, 0);
-            ShowPotatoPercent();
-            Save();
-            return 0;
-        }
-
         if (Message == WM_COMMAND)
         {
             const int Id = LOWORD(WParam);
@@ -318,10 +237,7 @@ namespace GameOptions
             else if (Id == 5) bBuilderPro = Checked();
             else if (Id == 6) RunHudDump();
             else if (Id == 8) RunAimDump();
-            else if (Id == 10) RunLayoutDump();
             else if (Id == 9) bAutoMaterial = Checked();
-            else if (Id == 11) bEditOnRelease = Checked();
-            else if (Id == 12) bPotato = Checked();
             else if (Id == 7 && HIWORD(WParam) == CBN_SELCHANGE)
             {
                 const auto Picked = SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
@@ -357,7 +273,7 @@ namespace GameOptions
         RegisterClassW(&Class);
 
         Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F3)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 540, nullptr, nullptr, Class.hInstance, nullptr);
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 400, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -389,7 +305,6 @@ namespace GameOptions
 
         Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 270, 28, 6);
         Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 306, 28, 8);
-        Add(L"BUTTON", L"List controller layout parts", BS_PUSHBUTTON, 342, 28, 10);
 
         HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 180, 160, 4);
         int Selected = 0;
@@ -401,17 +316,6 @@ namespace GameOptions
                 Selected = i;
         }
         SendMessageW(Combo, CB_SETCURSEL, Selected, 0);
-
-        Box(L"Edit and reset on release", 378, 11, bEditOnRelease);
-        Box(L"Potato graphics", 406, 12, bPotato);
-        PotatoLabel = Add(L"STATIC", L"", 0, 436, 18, 0);
-        ShowPotatoPercent();
-
-        INITCOMMONCONTROLSEX Controls{ sizeof(Controls), ICC_BAR_CLASSES };
-        InitCommonControlsEx(&Controls);
-        HWND Slider = Add(TRACKBAR_CLASSW, L"", TBS_HORZ, 456, 30, 13);
-        SendMessageW(Slider, TBM_SETRANGE, TRUE, MAKELPARAM(25, 100));
-        SendMessageW(Slider, TBM_SETPOS, TRUE, PotatoPercent.load());
 
         bool bWasDown = false;
         while (true)
@@ -434,8 +338,7 @@ namespace GameOptions
             bWasDown = bDown;
 
             HookPad();
-            DeviceTick();
-
+            SprintTick();
             Sleep(16);
         }
     }

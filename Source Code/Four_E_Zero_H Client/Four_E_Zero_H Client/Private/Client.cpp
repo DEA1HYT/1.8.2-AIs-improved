@@ -101,7 +101,6 @@ void JoinLocalServer()
     UKismetSystemLibrary::ExecuteConsoleCommand(World, FString(Command.c_str()), nullptr);
 }
 
-static std::atomic<bool> GTurboBuild{ false };   
 static std::atomic<int> GTurboToggles{ 0 };      
 static std::atomic<DWORD> GGameThreadId{ 0 };    
 
@@ -500,8 +499,12 @@ static void SendPlacement(AFortPlayerControllerAthena* Controller, UClass* Class
 
 static void TurboBuildTick(ULONGLONG Now)
 {
-    const bool bOn = GTurboBuild.load() && !GTurboBroken;
-    const bool bHeld = bOn && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 && GameHasFocus();
+    const bool bOn = GameOptions::bTurboBuild.load() && !GTurboBroken;
+
+    // Left mouse, or the right trigger. Builder Pro already keeps building while its buttons are held.
+    XINPUT_STATE Pad{};
+    const bool bTrigger = bOn && !GameOptions::bBuilderPro && GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger > 80;
+    const bool bHeld = bOn && (bTrigger || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) && GameHasFocus();
 
     if (!bHeld)
     {
@@ -1589,8 +1592,8 @@ static void AutoMaterialTick(ULONGLONG Now)
         return;
 
     XINPUT_STATE Pad{};
-    const bool bTrigger = !GameOptions::bBuilderPro && GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger > 80;
-    const bool bMouse = !GTurboBuild.load() && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool bTrigger = !GameOptions::bTurboBuild.load() && !GameOptions::bBuilderPro && GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger > 80;
+    const bool bMouse = !GameOptions::bTurboBuild.load() && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     if (!bTrigger && !bMouse)
         return;
 
@@ -1868,7 +1871,8 @@ static int DumpHudList(const wchar_t* File)
         std::wstring Lower = Path;
         for (auto& Ch : Lower)
             Ch = (wchar_t)towlower(Ch);
-        if (Lower.find(L"health") == std::wstring::npos && Lower.find(L"shield") == std::wstring::npos)
+        if (Lower.find(L"health") == std::wstring::npos && Lower.find(L"shield") == std::wstring::npos &&
+            Lower.find(L"teammember") == std::wstring::npos)
             continue;
 
         const std::wstring Class = WideObjectName((const UObject*)Object->Class);
@@ -1953,53 +1957,36 @@ static float ImageWidth(const UObject* Widget)
     return Offset >= 0 && Size != (uint32)-1 ? GetFromOffset<float>(Widget, (uint32)Offset + Size) : 0.f;
 }
 
-// Hides the bright tip at the end of the health and shield fill: a thin picture, or one named like a tip.
+// Hides the white tip at the end of your health and shield fill. In the HUD it is the size box named
+// SizeBoxHighlight inside each bar; hiding the box hides whatever it draws.
 static void RemoveBarTips()
 {
-    static std::map<const UObject*, bool> Reported;
-
     for (int i = 0; i < TUObjectArray::Num(); i++)
     {
         auto Object = TUObjectArray::GetObjectByIndex(i);
-        if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"Image")
+        if (!Object || !Object->Class || WideObjectName(Object) != L"SizeBoxHighlight")
             continue;
 
-        bool bBar = false, bLocal = false, bNumbers = false;
+        bool bBar = false, bLocal = false;
         for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
         {
             const std::wstring Name = WideObjectName((const UObject*)Outer);
             bBar |= Name == L"HitPointBarHealth" || Name == L"HitPointBarShield";
             bLocal |= Name == L"LocalPlayerHitPointInfo";
-            bNumbers |= Lowered(Name).find(L"text") != std::wstring::npos;
         }
-        if (!bBar || !bLocal || bNumbers)
+        if (!bBar || !bLocal)
             continue;
 
-        const std::wstring Name = Lowered(WideObjectName(Object));
-        const float Width = ImageWidth((const UObject*)Object);
-
-        bool bTip = Width > 0.f && Width <= 16.f;
-        for (const wchar_t* Part : { L"tip", L"edge", L"cap", L"leading", L"spark", L"marker" })
-            bTip |= Name.find(Part) != std::wstring::npos;
-        if (!bTip)
-            continue;
-
-        // Opacity, so that the HUD showing the widget again does not bring the tip back.
+        // Applied every time, because the HUD may show the part again.
         if (auto Function = ((UObject*)Object)->GetFunction("SetRenderOpacity"))
         {
             float Opacity = 0.f;
             ((UObject*)Object)->ProcessEvent((UFunction*)Function, &Opacity);
         }
-        else if (auto Hide = ((UObject*)Object)->GetFunction("SetVisibility"))
+        if (auto Function = ((UObject*)Object)->GetFunction("SetVisibility"))
         {
             uint8 Collapsed = 1;
-            ((UObject*)Object)->ProcessEvent((UFunction*)Hide, &Collapsed);
-        }
-
-        if (!Reported[(const UObject*)Object])
-        {
-            Reported[(const UObject*)Object] = true;
-            TellServer(L"health bar tip hidden: " + WideObjectName(Object));
+            ((UObject*)Object)->ProcessEvent((UFunction*)Function, &Collapsed);
         }
     }
 }
@@ -2058,6 +2045,266 @@ static void LongHealthBarsTick()
     }
 }
 
+// The top-left panel: your account ID and name in Burbank Big, with your teammates' names underneath, instead of
+// the dots and the health and shield bars.
+struct FPanelPart
+{
+    UObject* Object = nullptr;
+    int Index = -1;
+
+    bool Alive() const { return Object && TUObjectArray::GetObjectByIndex(Index) == Object; }
+};
+
+static std::vector<FPanelPart> GPanelHidden;
+static FPanelPart GPanelName;
+
+// The ID is the longest readable run in the player's replicated net ID (ANSI or wide characters).
+static std::wstring AccountIdOf(const UObject* PlayerState)
+{
+    static auto Struct = FindStruct("UniqueNetIdRepl");
+    const int32 Id = ReflectedOffset(PlayerState, "UniqueId");
+    const uint32 Field = Struct ? Struct->GetOffset("ReplicationBytes") : (uint32)-1;
+    if (Id < 0 || Field == (uint32)-1)
+        return std::wstring();
+
+    auto& Bytes = *(TArray<uint8>*)((uint8*)PlayerState + Id + Field);
+    const int Count = Bytes.Num();
+    if (Count <= 0 || Count > 4096)
+        return std::wstring();
+
+    const uint8* Data = (const uint8*)Bytes.GetData();
+    std::wstring Best, Run;
+    auto Take = [&](int Char)
+    {
+        if (Char > 32 && Char < 127)
+            Run += (wchar_t)Char;
+        else
+            Run.clear();
+        if (Run.size() > Best.size())
+            Best = Run;
+    };
+
+    for (int i = 0; i < Count; i++)
+        Take(Data[i]);
+    for (int Start = 0; Start < 2; Start++)
+    {
+        Run.clear();
+        for (int i = Start; i + 1 < Count; i += 2)
+            Take(Data[i] | (Data[i + 1] << 8));
+    }
+
+    const size_t Colon = Best.find_last_of(L':');
+    if (Colon != std::wstring::npos)
+        Best = Best.substr(Colon + 1);
+
+    return Best.size() >= 8 ? Best : std::wstring();
+}
+
+static void SetBurbankFont(UObject* TextBlock)
+{
+    static UObject* Burbank = nullptr;
+    if (!Burbank)
+        for (int i = 0; i < TUObjectArray::Num(); i++)
+        {
+            auto Object = TUObjectArray::GetObjectByIndex(i);
+            if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"Font")
+                continue;
+
+            const std::wstring Name = Lowered(WideObjectName(Object));
+            if (Name.find(L"burbankbig") == std::wstring::npos)
+                continue;
+
+            Burbank = (UObject*)Object;
+            if (Name.find(L"black") != std::wstring::npos)
+                break;
+        }
+
+    static auto Info = FindStruct("SlateFontInfo");
+    const int32 Offset = ReflectedOffset(TextBlock, "Font");
+    auto Function = TextBlock->GetFunction("SetFont");
+    const uint32 FontObject = Info ? Info->GetOffset("FontObject") : (uint32)-1;
+    const uint32 Typeface = Info ? Info->GetOffset("TypefaceFontName") : (uint32)-1;
+    if (!Burbank || Offset < 0 || !Function || FontObject == (uint32)-1)
+        return;
+
+    const int32 Size = Info->GetPropertiesSize();
+    uint8 Params[0x200] = {};
+    if (Size <= 0 || Size > (int32)sizeof(Params))
+        return;
+
+    // Keeps the size and outline the HUD already uses; only the typeface changes.
+    memcpy(Params, (uint8*)TextBlock + Offset, Size);
+    *(UObject**)(Params + FontObject) = Burbank;
+    if (Typeface != (uint32)-1)
+        memset(Params + Typeface, 0, 8);
+
+    TextBlock->ProcessEvent((UFunction*)Function, Params);
+}
+
+// The names of everyone else whose team number is yours, one per line.
+static std::wstring TeammateNames(const UObject* PlayerState)
+{
+    auto World = UWorld::GetWorld();
+    const int32 StateOffset = ReflectedOffset((const UObject*)World, "GameState");
+    auto GameState = StateOffset >= 0 ? GetFromOffset<UObject*>(World, (uint32)StateOffset) : nullptr;
+    const int32 ArrayOffset = ReflectedOffset(GameState, "PlayerArray");
+    const int32 TeamOffset = ReflectedOffset(PlayerState, "TeamIndex");
+    if (ArrayOffset < 0 || TeamOffset < 0)
+        return std::wstring();
+
+    const uint8 Team = GetFromOffset<uint8>(PlayerState, (uint32)TeamOffset);
+    if (!Team)
+        return std::wstring();   // not given a team yet
+
+    auto& Players = GetFromOffset<TArray<UObject*>>(GameState, (uint32)ArrayOffset);
+    std::wstring Names;
+    int Count = 0;
+
+    for (int i = 0; i < Players.Num() && Count < 3; i++)
+    {
+        const UObject* Other = Players[i];
+        if (!Other || Other == PlayerState || GetFromOffset<uint8>(Other, (uint32)TeamOffset) != Team)
+            continue;
+
+        const std::wstring Name = PlayerNameOf(Other);
+        if (Name.empty())
+            continue;
+
+        Names += L"\n" + Name;
+        Count++;
+    }
+    return Names;
+}
+
+// Finds your own entry in the team list: the one whose text is your name.
+static void FindNamePanel(const std::wstring& Name)
+{
+    // Every part of every entry, with whether it is a picture.
+    std::vector<std::pair<const UObject*, std::pair<bool, FPanelPart>>> Parts;
+    const UObject* Panel = nullptr;
+    FPanelPart Text;
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        const bool bPicture = Class == L"Image" || Class == L"ProgressBar";
+        const bool bText = Class.find(L"TextBlock") != std::wstring::npos;
+        if (!bPicture && !bText)
+            continue;
+
+        const UObject* Entry = nullptr;
+        bool bLive = false;
+        for (auto Outer = (const UObject*)Object->Outer; Outer; Outer = (const UObject*)Outer->Outer)
+        {
+            const std::wstring OuterName = WideObjectName(Outer);
+            if (!Entry && OuterName.rfind(L"AthenaTeamMemberInfo_C_", 0) == 0)
+                Entry = Outer;
+            bLive |= OuterName.find(L"FortGameInstance") != std::wstring::npos;
+        }
+        if (!Entry || !bLive)
+            continue;
+
+        Parts.push_back({ Entry, { bPicture, { Object, i } } });
+        if (bPicture)
+            continue;
+
+        const int32 Offset = ReflectedOffset(Object, "Text");
+        if (Offset < 0)
+            continue;
+
+        const std::wstring Shown = TextToWide(GetFromOffset<FText>(Object, (uint32)Offset));
+        if (Shown == Name || (Object == GPanelName.Object && Shown.find(Name) != std::wstring::npos))
+        {
+            Panel = Entry;
+            Text = { Object, i };
+        }
+    }
+
+    const bool bNew = Text.Object != GPanelName.Object;
+    GPanelName = Text;
+    // Your own pictures go, and the whole of every other entry: those names are listed under yours.
+    GPanelHidden.clear();
+    if (Panel)
+        for (auto& [Entry, Part] : Parts)
+            if (Part.first || Entry != Panel)
+                GPanelHidden.push_back(Part.second);
+
+    if (bNew && GPanelName.Object)
+        SetBurbankFont(GPanelName.Object);
+}
+
+static void NamePanelTick(ULONGLONG Now)
+{
+    static ULONGLONG LastFind = 0, LastApply = 0;
+    static std::wstring Wanted;
+    static FText WantedText;
+
+    if (Now - LastApply < 100)
+        return;
+    LastApply = Now;
+
+    auto Controller = LocalController();
+    const int32 StateOffset = Controller ? ReflectedOffset((const UObject*)Controller, "PlayerState") : -1;
+    const UObject* PlayerState = StateOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)StateOffset) : nullptr;
+    const std::wstring Name = PlayerState ? PlayerNameOf(PlayerState) : std::wstring();
+    if (Name.empty())
+        return;
+
+    if (Now - LastFind >= 2000)
+    {
+        LastFind = Now;
+        FindNamePanel(Name);
+    }
+
+    if (!GPanelName.Alive())
+        return;
+
+    const std::wstring Id = AccountIdOf(PlayerState);
+    const std::wstring Lines = (Id.empty() ? Name : Id + L"\n" + Name) + TeammateNames(PlayerState);
+    if (Lines != Wanted)
+    {
+        Wanted = Lines;
+        WantedText = MakeText(Wanted);
+    }
+
+    // Applied again and again, because the HUD writes the plain name and shows the bars again.
+    if (auto Function = GPanelName.Object->GetFunction("SetText"))
+        GPanelName.Object->ProcessEvent((UFunction*)Function, &WantedText);
+
+    for (auto& Part : GPanelHidden)
+    {
+        if (!Part.Alive())
+            continue;
+
+        if (auto Function = Part.Object->GetFunction("SetVisibility"))
+        {
+            uint8 Hidden = 2;
+            Part.Object->ProcessEvent((UFunction*)Function, &Hidden);
+        }
+    }
+}
+
+// Kept apart, so that a fault here does not switch off turbo building and the killfeed.
+static void NamePanelGuarded(ULONGLONG Now)
+{
+    static bool bBroken = false;
+    if (bBroken)
+        return;
+
+    __try
+    {
+        NamePanelTick(Now);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        bBroken = true;
+    }
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -2075,6 +2322,8 @@ static void GameThreadTick()
         LongHealthBarsTick();
         RemoveBarTips();
     }
+
+    NamePanelGuarded(Now);
 
     if (GFaultToReport)
     {
@@ -2333,8 +2582,8 @@ void ClientThread()
         {
             bPressed = true;
 
-            const bool bNowOn = !GTurboBuild.load();
-            GTurboBuild.store(bNowOn);
+            GameOptions::bTurboBuild.store(!GameOptions::bTurboBuild.load());
+            GameOptions::Save();
             GTurboToggles++;
         }
 

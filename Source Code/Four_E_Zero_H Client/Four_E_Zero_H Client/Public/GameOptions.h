@@ -78,6 +78,7 @@ namespace GameOptions
     // Which device the player touched last. No keyboard or mouse input is faked while it is the controller,
     // because that makes the game switch over to keyboard and mouse.
     inline std::atomic<bool> bPadActive{ false };
+    inline std::atomic<ULONGLONG> LastPadInput{ 0 };
     inline std::atomic<int> Sprinting{ -1 };          // 1 yes, 0 no, -1 unknown; written by the game thread
     inline std::atomic<ULONGLONG> FireUntil{ 0 };     // build immediately on controller: a short RT press
 
@@ -117,7 +118,7 @@ namespace GameOptions
         auto& Game = Pad->Gamepad;
 
         // Controller auto run: hold L3, and press it again if the sprint has dropped.
-        const bool bRun = bAutoRun && bPadActive && Game.sThumbLY > 24000 &&
+        const bool bRun = (bAutoRun || bSprintByDefault) && bPadActive && Game.sThumbLY > 24000 &&
                           Game.bLeftTrigger < 30 && Game.bRightTrigger < 30 && GameIsForegroundNow();
         static bool bLT = false, bRT = false, bLB = false, bRB = false, bEdit = false, bDL = false;
         const bool bBuild = bBuilderPro && bInBuild;
@@ -227,42 +228,28 @@ namespace GameOptions
         if (ReadPad(Pad))
         {
             auto& P = Pad.Gamepad;
-            auto Moved = [](SHORT Value) { return Value > 12000 || Value < -12000; };   // ignores stick drift
+            auto Moved = [](SHORT Value) { return Value > 12000 || Value < -12000; };
             if (P.wButtons || P.bLeftTrigger > 30 || P.bRightTrigger > 30 ||
                 Moved(P.sThumbLX) || Moved(P.sThumbLY) || Moved(P.sThumbRX) || Moved(P.sThumbRY))
             {
                 bPadActive = true;
+                LastPadInput = GetTickCount64();
                 return;
             }
         }
 
-        // Mouse buttons and keys. Stops before the codes Windows uses for controller buttons.
+        // Keep controller mode through brief neutral frames. This prevents incidental
+        // keyboard state or a short pause between stick movements from stealing focus.
+        if (bPadActive && GetTickCount64() - LastPadInput.load() < 1000)
+            return;
+
+        // Only real, currently-held keyboard/mouse input can select that device.
         for (int Key = 1; Key < 0xC3; Key++)
             if (GetAsyncKeyState(Key) & 0x8000)
             {
                 bPadActive = false;
                 return;
             }
-    }
-
-    // Sprinting on keyboard is done by holding Left Shift for the player.
-    inline void SprintTick()
-    {
-        static bool bHolding = false;
-        bool bWant = false;
-
-        if (GameIsForeground() && !bPadActive && bSprintByDefault && (GetAsyncKeyState('W') & 0x8000))
-            bWant = true;
-
-        if (bWant == bHolding)
-            return;
-
-        INPUT Input{};
-        Input.type = INPUT_KEYBOARD;
-        Input.ki.wScan = 0x2A; // Left Shift
-        Input.ki.dwFlags = KEYEVENTF_SCANCODE | (bWant ? 0 : KEYEVENTF_KEYUP);
-        SendInput(1, &Input, sizeof(Input));
-        bHolding = bWant;
     }
 
     inline void ShowMenu(bool bShow)
@@ -408,7 +395,7 @@ namespace GameOptions
 
             HookPad();
             DeviceTick();
-            SprintTick();
+
             Sleep(16);
         }
     }

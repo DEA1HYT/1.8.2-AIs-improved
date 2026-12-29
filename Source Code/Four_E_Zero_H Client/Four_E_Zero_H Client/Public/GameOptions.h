@@ -4,9 +4,11 @@
 #include <atomic>
 #include <string>
 #include <Xinput.h>
+#include <commctrl.h>
 #include <shlobj.h>
 
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "xinput9_1_0.lib")
@@ -21,6 +23,16 @@ namespace GameOptions
     inline std::atomic<bool> bAutoMaterial{ false };
     inline std::atomic<int> EditButton{ 0 };         // index into EditButtons
     inline HWND Menu = nullptr;
+    inline std::atomic<bool> bEditOnRelease{ true };   // edit and reset on release
+    inline std::atomic<bool> bPotato{ false };
+    inline std::atomic<int> PotatoPercent{ 50 };       // 3D resolution while potato graphics is on
+    inline HWND PotatoLabel = nullptr;
+
+    inline void ShowPotatoPercent()
+    {
+        const std::wstring Text = L"Potato resolution: " + std::to_wstring(PotatoPercent.load()) + L"%";
+        SetWindowTextW(PotatoLabel, Text.c_str());
+    }
 
     // Buttons that can be the controller edit button when there is a hold time.
     inline constexpr WORD EditButtons[] = { XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_GAMEPAD_A,
@@ -201,6 +213,10 @@ namespace GameOptions
         bAutoMaterial = Read(L"AutoMaterial") != 0;
         const int Button = Read(L"EditButton");
         EditButton = (Button >= 0 && Button < EditButtonCount) ? Button : 0;
+        bEditOnRelease = GetPrivateProfileIntW(L"Options", L"EditOnRelease", 1, Path.c_str()) != 0;
+        bPotato = Read(L"Potato") != 0;
+        const int Percent = (int)GetPrivateProfileIntW(L"Options", L"PotatoPercent", 50, Path.c_str());
+        PotatoPercent = (Percent >= 25 && Percent <= 100) ? Percent : 50;
     }
 
     inline void Save()
@@ -217,6 +233,9 @@ namespace GameOptions
         Write(L"BuilderPro", bBuilderPro);
         Write(L"EditButton", EditButton);
         Write(L"AutoMaterial", bAutoMaterial);
+        Write(L"EditOnRelease", bEditOnRelease);
+        Write(L"Potato", bPotato);
+        Write(L"PotatoPercent", PotatoPercent);
     }
 
     inline void DeviceTick()
@@ -280,6 +299,14 @@ namespace GameOptions
             return 0;
         }
 
+        if (Message == WM_HSCROLL && LParam)
+        {
+            PotatoPercent = (int)SendMessageW((HWND)LParam, TBM_GETPOS, 0, 0);
+            ShowPotatoPercent();
+            Save();
+            return 0;
+        }
+
         if (Message == WM_COMMAND)
         {
             const int Id = LOWORD(WParam);
@@ -293,6 +320,8 @@ namespace GameOptions
             else if (Id == 8) RunAimDump();
             else if (Id == 10) RunLayoutDump();
             else if (Id == 9) bAutoMaterial = Checked();
+            else if (Id == 11) bEditOnRelease = Checked();
+            else if (Id == 12) bPotato = Checked();
             else if (Id == 7 && HIWORD(WParam) == CBN_SELCHANGE)
             {
                 const auto Picked = SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
@@ -328,7 +357,7 @@ namespace GameOptions
         RegisterClassW(&Class);
 
         Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F3)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 440, nullptr, nullptr, Class.hInstance, nullptr);
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 540, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -372,6 +401,17 @@ namespace GameOptions
                 Selected = i;
         }
         SendMessageW(Combo, CB_SETCURSEL, Selected, 0);
+
+        Box(L"Edit and reset on release", 378, 11, bEditOnRelease);
+        Box(L"Potato graphics", 406, 12, bPotato);
+        PotatoLabel = Add(L"STATIC", L"", 0, 436, 18, 0);
+        ShowPotatoPercent();
+
+        INITCOMMONCONTROLSEX Controls{ sizeof(Controls), ICC_BAR_CLASSES };
+        InitCommonControlsEx(&Controls);
+        HWND Slider = Add(TRACKBAR_CLASSW, L"", TBS_HORZ, 456, 30, 13);
+        SendMessageW(Slider, TBM_SETRANGE, TRUE, MAKELPARAM(25, 100));
+        SendMessageW(Slider, TBM_SETPOS, TRUE, PotatoPercent.load());
 
         bool bWasDown = false;
         while (true)

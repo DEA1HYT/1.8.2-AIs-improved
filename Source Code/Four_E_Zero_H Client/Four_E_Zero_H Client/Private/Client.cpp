@@ -41,35 +41,42 @@ void* SelectReset(void* a1)
 // An edit press waiting out the hold time. Game thread only.
 static AFortPlayerControllerAthena* GPendingEdit = nullptr;
 static ULONGLONG GPendingEditAt = 0;
-static WORD GPendingButtons = 0;
 
 static int32 ReflectedOffset(const UObject* Object, const char* Name);
 
-void PerformBuildingEditInteraction(AFortPlayerControllerAthena* _this)
+static bool IsEditing(AFortPlayerControllerAthena* Controller)
 {
-    if (bDisablePreEdits && _this->TargetedBuilding->IsA<ABuildingPlayerPrimitivePreview>())
+    const int32 Offset = ReflectedOffset(Controller, "EditBuildingActor");
+    return Offset >= 0 && GetFromOffset<UObject*>(Controller, (uint32)Offset);
+}
+
+static void EditNow(AFortPlayerControllerAthena* Controller)
+{
+    if (bDisablePreEdits && Controller->TargetedBuilding && Controller->TargetedBuilding->IsA<ABuildingPlayerPrimitivePreview>())
         return;
 
-    if (GameOptions::EditHoldMs > 0)
+    PerformBuildingEditInteractionOG(Controller);
+}
+
+// The game's own edit input. With a hold time, the controller goes through EditHoldTick instead.
+void PerformBuildingEditInteraction(AFortPlayerControllerAthena* _this)
+{
+    // Confirming or leaving an edit stays instant.
+    if (GameOptions::EditHoldMs > 0 && !IsEditing(_this))
     {
-        // Confirming or leaving an edit stays instant.
-        const int32 Editing = ReflectedOffset(_this, "EditBuildingActor");
-
-        XINPUT_STATE Pad{};
-        const WORD Buttons = GameOptions::ReadPad(Pad) ? Pad.Gamepad.wButtons : 0;
-        const bool bKey = (GetAsyncKeyState('G') & 0x8000) != 0;
-
-        // With neither G nor a pad button down (rebound key), edit straight away.
-        if ((bKey || Buttons) && !(Editing >= 0 && GetFromOffset<UObject*>(_this, (uint32)Editing)))
+        if (GetAsyncKeyState('G') & 0x8000)
         {
             GPendingEdit = _this;
             GPendingEditAt = GetTickCount64() + GameOptions::EditHoldMs;
-            GPendingButtons = bKey ? 0 : Buttons;
             return;
         }
+
+        XINPUT_STATE Pad{};
+        if (GameOptions::GetPadOG && GameOptions::ReadPad(Pad) && Pad.Gamepad.wButtons)
+            return;
     }
 
-    return PerformBuildingEditInteractionOG(_this);
+    EditNow(_this);
 }
 
 void JoinLocalServer()
@@ -372,6 +379,20 @@ static bool InBuildMode(AFortPlayerControllerAthena* Controller)
     return Fn && Controller->Call<bool>(Fn);
 }
 
+static void SendPlacement(AFortPlayerControllerAthena* Controller, UClass* Class, const float (&Loc)[3], const float (&Rot)[3], bool bMirrored)
+{
+    alignas(16) uint8 Buffer[0x110] = {};
+
+    *(UClass**)(Buffer + GCreateDataOffset) = Class;
+    *(int32*)(Buffer + GCreateDataOffset + 8) = GTurbo.PreviousLevel;
+    *(int32*)(Buffer + GCreateDataOffset + 12) = GTurbo.UpgradeLevel;
+    memcpy(Buffer + GCreateLocOffset, Loc, sizeof(Loc));
+    memcpy(Buffer + GCreateRotOffset, Rot, sizeof(Rot));
+    Buffer[GCreateMirrorOffset] = bMirrored ? 1 : 0;
+
+    Controller->ProcessEvent(GCreateBuildingFn, Buffer);
+}
+
 static void TurboBuildTick(ULONGLONG Now)
 {
     const bool bOn = GTurboBuild.load() && !GTurboBroken;
@@ -444,16 +465,7 @@ static void TurboBuildTick(ULONGLONG Now)
     if (bSameSpot && Now - GTurbo.LastSend < 400)
         return;
 
-    alignas(16) uint8 Buffer[0x110] = {};
-
-    *(UClass**)(Buffer + GCreateDataOffset) = Class;
-    *(int32*)(Buffer + GCreateDataOffset + 8) = GTurbo.PreviousLevel;
-    *(int32*)(Buffer + GCreateDataOffset + 12) = GTurbo.UpgradeLevel;
-    memcpy(Buffer + GCreateLocOffset, Loc, sizeof(Loc));
-    memcpy(Buffer + GCreateRotOffset, Rot, sizeof(Rot));
-    Buffer[GCreateMirrorOffset] = bMirrored ? 1 : 0;
-
-    Controller->ProcessEvent(GCreateBuildingFn, Buffer);
+    SendPlacement(Controller, Class, Loc, Rot, bMirrored);
 
     if (!bSameSpot)
         GTurbo.SpotsThisHold++;
@@ -1113,21 +1125,181 @@ static void BeforeEvent(UObject* Object, UFunction* Function, void* Params)
 
 static void EditHoldTick(ULONGLONG Now)
 {
-    if (!GPendingEdit)
+    auto Controller = LocalController();
+
+    // Keyboard: G held for the whole hold time.
+    if (GPendingEdit)
+    {
+        if (!(GetAsyncKeyState('G') & 0x8000) || GPendingEdit != Controller)
+            GPendingEdit = nullptr;
+        else if (Now >= GPendingEditAt)
+        {
+            GPendingEdit = nullptr;
+            EditNow(Controller);
+        }
+    }
+
+    // Controller: hold the chosen button to edit, press it once to confirm, tap it for its normal job.
+    static bool bWasDown = false, bUsed = false;
+    static ULONGLONG DownAt = 0;
+
+    const bool bOwn = GameOptions::EditHoldMs > 0 && GameOptions::GetPadOG && PerformBuildingEditInteractionOG &&
+                      Controller && GameOptions::GameIsForeground();
+    GameOptions::bOwnEdit = bOwn;
+
+    const WORD Button = GameOptions::EditButtons[GameOptions::EditButton];
+    XINPUT_STATE Pad{};
+    const bool bDown = GameOptions::ReadPad(Pad) && (Pad.Gamepad.wButtons & Button) != 0;
+
+    if (!bOwn)
+    {
+        bUsed = true;   // a press that began elsewhere does nothing here
+    }
+    else if (bDown && !bWasDown)
+    {
+        DownAt = Now;
+        bUsed = IsEditing(Controller);
+        if (bUsed)
+            EditNow(Controller);
+    }
+    else if (bDown && !bUsed && Now - DownAt >= (ULONGLONG)GameOptions::EditHoldMs)
+    {
+        bUsed = true;
+        EditNow(Controller);
+    }
+    else if (!bDown && bWasDown && !bUsed)
+    {
+        GameOptions::TapButton = Button;
+        GameOptions::TapUntil = Now + 80;
+    }
+
+    bWasDown = bDown;
+}
+
+// ---- edit mode aim assist: switched off ----
+struct FAimProperty
+{
+    const UObject* Property;
+    const UClass* Owner;
+    bool bBool;
+};
+
+static std::wstring Lowered(std::wstring Text)
+{
+    for (auto& Ch : Text)
+        Ch = (wchar_t)towlower(Ch);
+    return Text;
+}
+
+static bool LooksLikeAimAssist(const std::wstring& Lower)
+{
+    for (const wchar_t* Part : { L"assist", L"magnet", L"sticky", L"adhesion", L"friction" })
+        if (Lower.find(Part) != std::wstring::npos)
+            return true;
+    return false;
+}
+
+// Zeroes every number and switch whose name, or owner's name, marks it as edit mode aim help.
+static void RemoveEditAimAssist()
+{
+    static std::vector<FAimProperty> Found;
+    static bool bScanned = false;
+
+    if (!bScanned)
+    {
+        bScanned = true;
+
+        for (int i = 0; i < TUObjectArray::Num(); i++)
+        {
+            auto Object = TUObjectArray::GetObjectByIndex(i);
+            if (!Object || !Object->Class || !Object->Outer)
+                continue;
+
+            const std::wstring Name = Lowered(WideObjectName(Object));
+            if (!LooksLikeAimAssist(Name))
+                continue;
+
+            const std::wstring Kind = WideObjectName((const UObject*)Object->Class);
+            if (Kind != L"FloatProperty" && Kind != L"BoolProperty")
+                continue;
+
+            if ((Lowered(WideObjectName(Object->Outer)) + Name).find(L"edit") == std::wstring::npos)
+                continue;
+
+            Found.push_back({ (const UObject*)Object, (const UClass*)Object->Outer, Kind == L"BoolProperty" });
+        }
+
+        TellServer(L"edit aim assist: " + std::to_wstring(Found.size()) + L" setting(s) found to switch off.");
+    }
+
+    if (Found.empty())
         return;
 
-    XINPUT_STATE Pad{};
-    const bool bHeld = GPendingButtons
-        ? GameOptions::ReadPad(Pad) && (Pad.Gamepad.wButtons & GPendingButtons) == GPendingButtons
-        : (GetAsyncKeyState('G') & 0x8000) != 0;
-
-    if (!bHeld || GPendingEdit != LocalController())
-        GPendingEdit = nullptr;
-    else if (Now >= GPendingEditAt)
+    for (int i = 0; i < TUObjectArray::Num(); i++)
     {
-        auto Controller = GPendingEdit;
-        GPendingEdit = nullptr;
-        PerformBuildingEditInteractionOG(Controller);
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        for (const auto& Entry : Found)
+        {
+            if (!((const UObject*)Object)->IsA(Entry.Owner))
+                continue;
+
+            const uint32 Offset = GetFromOffset<uint32>(Entry.Property, Offsets::Offset_Internal);
+            if (Entry.bBool)
+                GetFromOffset<uint8>(Object, Offset) &= (uint8)~((const UField*)Entry.Property)->GetFieldMask();
+            else
+                GetFromOffset<float>(Object, Offset) = 0.f;
+        }
+    }
+}
+
+static void EditAimAssistTick()
+{
+    static bool bWasEditing = false;
+    auto Controller = LocalController();
+    const bool bEditing = Controller && IsEditing(Controller);
+
+    if (bEditing && !bWasEditing)
+        RemoveEditAimAssist();
+
+    bWasEditing = bEditing;
+}
+
+// Everything that sounds like aim help, so a missed setting can be found by name.
+static int DumpAimList(const wchar_t* File)
+{
+    std::wofstream Out(File, std::ios::trunc);
+    if (!Out)
+        return -1;
+
+    int Written = 0;
+    for (int i = 0; i < TUObjectArray::Num() && Written < 3000; i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || !LooksLikeAimAssist(Lowered(WideObjectName(Object))))
+            continue;
+
+        std::wstring Path = WideObjectName(Object);
+        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
+            Path = WideObjectName((const UObject*)Outer) + L"." + Path;
+
+        Out << WideObjectName((const UObject*)Object->Class) << L"  " << Path << L"\n";
+        Written++;
+    }
+    return Written;
+}
+
+static int DumpAimGuarded(const wchar_t* File)
+{
+    __try
+    {
+        return DumpAimList(File);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return -1;
     }
 }
 
@@ -1174,38 +1346,76 @@ static void BuildImmediatelyTick()
     bReleaseNext = true;
 }
 
-static void SendBuildKey(WORD ScanCode)
+struct FBuildPiece
 {
-    INPUT Input[2]{};
-    for (int i = 0; i < 2; i++)
+    const wchar_t* Item;    // the inventory item that selects the piece
+    const wchar_t* Class;   // part of the name of the class it then previews
+};
+
+// RT wall, RB floor, LT stairs, LB cone.
+static const FBuildPiece BuildPieces[4] = {
+    { L"BuildingItemData_Wall", L"Solid" },
+    { L"BuildingItemData_Floor", L"Floor" },
+    { L"BuildingItemData_Stair_W", L"Stair" },
+    { L"BuildingItemData_RoofS", L"Roof" },
+};
+
+// Equips a build piece straight from the inventory, with no key or mouse input.
+static bool SelectPiece(AFortPlayerControllerAthena* Controller, const wchar_t* ItemName)
+{
+    const int32 InventoryOffset = ReflectedOffset(Controller, "WorldInventory");
+    auto Inventory = InventoryOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)InventoryOffset) : nullptr;
+    const int32 ListOffset = ReflectedOffset(Inventory, "Inventory");
+    auto List = FindStruct("FortItemList");
+    auto Entry = FindStruct("FortItemEntry");
+    if (ListOffset < 0 || !List || !Entry)
+        return false;
+
+    const uint32 EntriesOffset = List->GetOffset("ReplicatedEntries");
+    const uint32 DefinitionOffset = Entry->GetOffset("ItemDefinition");
+    const uint32 GuidOffset = Entry->GetOffset("ItemGuid");
+    const int32 EntrySize = Entry->GetPropertiesSize();
+    if (EntriesOffset == (uint32)-1 || DefinitionOffset == (uint32)-1 || GuidOffset == (uint32)-1)
+        return false;
+
+    const uint8* Array = (const uint8*)Inventory + ListOffset + EntriesOffset;
+    const uint8* Data = *(const uint8* const*)Array;
+    const int32 Count = *(const int32*)(Array + 8);
+
+    for (int i = 0; Data && i < Count; i++)
     {
-        Input[i].type = INPUT_KEYBOARD;
-        Input[i].ki.wScan = ScanCode;
-        Input[i].ki.dwFlags = KEYEVENTF_SCANCODE | (i ? KEYEVENTF_KEYUP : 0);
+        const uint8* Item = Data + i * EntrySize;
+        auto Definition = *(const UObject* const*)(Item + DefinitionOffset);
+        if (!Definition || WideObjectName(Definition) != ItemName)
+            continue;
+
+        for (const char* Name : { "ServerExecuteInventoryItem", "ClientEquipItem" })
+        {
+            auto Function = Controller->GetFunction(Name);
+            if (!Function)
+                continue;
+
+            alignas(16) uint8 Params[0x40] = {};
+            memcpy(Params, Item + GuidOffset, 0x10);
+            Params[0x10] = 1;   // ClientEquipItem's bForceExecute
+            Controller->ProcessEvent(Function, Params);
+        }
+        return true;
     }
-    SendInput(2, Input, sizeof(INPUT));
+    return false;
 }
 
-static void SendPlaceButton(bool bDown)
-{
-    INPUT Input{};
-    Input.type = INPUT_MOUSE;
-    Input.mi.dwFlags = bDown ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-    SendInput(1, &Input, sizeof(Input));
-}
-
-// Builder Pro: RT wall, RB floor, LT stairs, LB roof. First press picks the piece, the next
-// places it (or the same press, with "build immediately"). Needs those pieces bound to Z X C V.
+// Our own controller layout. A press selects the piece and places it; holding keeps building.
 static void BuilderProTick(ULONGLONG Now)
 {
-    static const WORD Keys[4] = { 0x2C, 0x2D, 0x2E, 0x2F };   // Z X C V
     static bool bWasDown[4] = {};
-    static int Selected = -1, Placing = -1;
-    static ULONGLONG PlaceAt = 0;
-    static bool bMouseDown = false;
+    static int Wanted = -1;
+    static bool bPlaced = false;
+    static ULONGLONG PressedAt = 0, ReadyAt = 0, LastSend = 0;
+    static float LastLoc[3] = {}, LastRot[3] = {};
 
     auto Controller = LocalController();
-    const bool bBuilding = Controller && InBuildMode(Controller);
+    const bool bBuilding = Controller && InBuildMode(Controller) && !IsEditing(Controller);
     GameOptions::bInBuild = bBuilding;
 
     XINPUT_STATE Pad{};
@@ -1220,49 +1430,71 @@ static void BuilderProTick(ULONGLONG Now)
     // Only act when the hook is in, or the game would also act on the same buttons.
     const bool bActive = GameOptions::bBuilderPro && GameOptions::GetPadOG && bBuilding && GameOptions::GameIsForeground();
 
-    if (!bActive)
-    {
-        Selected = Placing = -1;
-    }
-    else
-    {
-        for (int i = 0; i < 4; i++)
-        {
-            if (!Down[i] || bWasDown[i])
-                continue;
-
-            const bool bAlready = Selected == i;
-            if (!bAlready)
-            {
-                if (bMouseDown)
-                {
-                    SendPlaceButton(false);
-                    bMouseDown = false;
-                }
-                SendBuildKey(Keys[i]);
-                Selected = i;
-            }
-
-            Placing = (bAlready || GameOptions::bBuildImmediately) ? i : -1;
-            PlaceAt = Now + (bAlready ? 0 : 50);
-        }
-    }
-
     for (int i = 0; i < 4; i++)
+    {
+        if (bActive && Down[i] && !bWasDown[i])
+        {
+            Wanted = i;
+            bPlaced = false;
+            PressedAt = Now;
+            ReadyAt = LastSend = 0;
+            if (!SelectPiece(Controller, BuildPieces[i].Item))
+            {
+                TellServer(std::wstring(L"builder pro: not in your inventory: ") + BuildPieces[i].Item);
+                Wanted = -1;
+            }
+        }
         bWasDown[i] = Down[i];
+    }
 
-    if (bMouseDown && (Placing < 0 || !Down[Placing]))
+    // A quick tap still places once, as long as the piece comes up within half a second.
+    if (!bActive || (Wanted >= 0 && !Down[Wanted] && (bPlaced || Now - PressedAt > 500)))
+        Wanted = -1;
+
+    if (Wanted < 0)
+        return;
+
+    FindCreateBuildingParams(Controller);
+
+    const int32 ClassOffset = ReflectedOffset(Controller, "CurrentBuildableClass");
+    auto Preview = (ABuildingPlayerPrimitivePreview*)Controller->BuildPreviewMarker;
+    if (!GCreateUsable || ClassOffset < 0 || !Preview || Preview->bHidden)
+        return;
+
+    UClass* Class = GetFromOffset<UClass*>(Controller, (uint32)ClassOffset);
+    if (!Class || WideObjectName((const UObject*)Class).find(BuildPieces[Wanted].Class) == std::wstring::npos)
     {
-        SendPlaceButton(false);
-        bMouseDown = false;
-        Placing = -1;
+        static bool bReported = false;
+        if (!bReported && Now - PressedAt > 500)
+        {
+            bReported = true;
+            TellServer(std::wstring(L"builder pro: wanted a ") + BuildPieces[Wanted].Class + L" preview, the game has " +
+                       WideObjectName((const UObject*)Class));
+        }
+        ReadyAt = 0;
+        return;
     }
-    else if (!bMouseDown && Placing >= 0 && Now >= PlaceAt)
-    {
-        // A quick tap still places once: the release follows on the next tick.
-        SendPlaceButton(true);
-        bMouseDown = true;
-    }
+
+    // Give the preview a moment to move to where the new piece goes.
+    if (!ReadyAt)
+        ReadyAt = Now + 30;
+    if (Now < ReadyAt || (LastSend && Now - LastSend < 60))
+        return;
+
+    const FVector Location = ((AActor*)Preview)->K2_GetActorLocation();
+    const FRotator Rotation = ((AActor*)Preview)->K2_GetActorRotation();
+    const float Loc[3] = { (float)Location.X, (float)Location.Y, (float)Location.Z };
+    const float Rot[3] = { (float)Rotation.Pitch, (float)Rotation.Yaw, (float)Rotation.Roll };
+
+    const bool bSameSpot = LastSend && memcmp(LastLoc, Loc, sizeof(Loc)) == 0 && memcmp(LastRot, Rot, sizeof(Rot)) == 0;
+    if (bSameSpot && Now - LastSend < 400)
+        return;
+
+    SendPlacement(Controller, Class, Loc, Rot, Controller->bBuildPreviewMirrored);
+    bPlaced = true;
+    LastSend = Now;
+    memcpy(LastLoc, Loc, sizeof(Loc));
+    memcpy(LastRot, Rot, sizeof(Rot));
 }
 
 // Writes the names of the health and shield HUD objects, so the right widgets can be resized.
@@ -1415,6 +1647,7 @@ static void GameThreadTick()
         TurboBuildTick(Now);
         GTickStage = 3;
         EditHoldTick(Now);
+        EditAimAssistTick();
         GTickStage = 4;
         BuildImmediatelyTick();
         GTickStage = 5;
@@ -1809,5 +2042,6 @@ void Client::Init()
 
     CreateThread(0, 0, (LPTHREAD_START_ROUTINE)ClientThread, 0, 0, 0);
     GameOptions::DumpHud = DumpHudGuarded;
+    GameOptions::DumpAim = DumpAimGuarded;
     CreateThread(0, 0, GameOptions::Run, 0, 0, 0);
 }

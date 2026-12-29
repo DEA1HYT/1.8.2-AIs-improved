@@ -4,9 +4,11 @@
 #include <atomic>
 #include <string>
 #include <Xinput.h>
+#include <shlobj.h>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "xinput9_1_0.lib")
 
 namespace GameOptions
@@ -16,7 +18,20 @@ namespace GameOptions
     inline std::atomic<bool> bSprintByDefault{ false };
     inline std::atomic<int> EditHoldMs{ 0 };
     inline std::atomic<bool> bBuilderPro{ false };
-    inline std::atomic<bool> bDumpHud{ false };
+    // Set by Client.cpp. Writes the list to the file and returns how many lines, or -1 if it failed.
+    inline int (*DumpHud)(const wchar_t* Path) = nullptr;
+
+    inline void RunHudDump()
+    {
+        wchar_t Desktop[MAX_PATH] = L".";
+        SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, Desktop);
+        const std::wstring Path = std::wstring(Desktop) + L"\\FourEZeroH_hud.txt";
+
+        const int Lines = DumpHud ? DumpHud(Path.c_str()) : -1;
+        const std::wstring Text = Lines < 0 ? L"The list could not be written to:\n" + Path
+            : L"Wrote " + std::to_wstring(Lines) + L" lines to:\n" + Path;
+        MessageBoxW(Menu, Text.c_str(), L"HUD list", MB_OK | MB_TOPMOST);
+    }
     inline std::atomic<bool> bInBuild{ false };      // written by the game thread
 
     // The game's XInputGetState, once hooked.
@@ -168,7 +183,7 @@ namespace GameOptions
             else if (Id == 2) bAutoRun = Checked();
             else if (Id == 3) bSprintByDefault = Checked();
             else if (Id == 5) bBuilderPro = Checked();
-            else if (Id == 6) bDumpHud = true;
+            else if (Id == 6) RunHudDump();
             else if (Id == 4 && HIWORD(WParam) == CBN_SELCHANGE)
             {
                 const auto Picked = SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);

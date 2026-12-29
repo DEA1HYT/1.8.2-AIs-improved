@@ -286,9 +286,7 @@ namespace Admin
 
         // Bullet spread is worked out on each player's own game, so tell their client DLL the setting.
         static ULONGLONG NextSpreadNote = 0;
-        static bool bEverOn = false;
-        bEverOn |= FConfiguration::bSniperNoSpread;
-        const bool bSendSpread = bEverOn && Now >= NextSpreadNote;
+        const bool bSendSpread = Now >= NextSpreadNote;
         if (bSendSpread)
             NextSpreadNote = Now + 3000;
 
@@ -303,6 +301,7 @@ namespace Admin
             {
                 float LifeTime = 1.f;
                 PC->ClientMessage(FString(FConfiguration::bSniperNoSpread ? L"E0H_NOSPREAD 1" : L"E0H_NOSPREAD 0"), FName(), LifeTime);
+                PC->ClientMessage(FString(FConfiguration::bGunsLessAccurate ? L"E0H_WIDESPREAD 1" : L"E0H_WIDESPREAD 0"), FName(), LifeTime);
             }
 
             Players.push_back({ PC, BotAI::DisplayName(PC->PlayerState), (int)PC->PlayerState->TeamIndex, PC->MyFortPawn != nullptr });

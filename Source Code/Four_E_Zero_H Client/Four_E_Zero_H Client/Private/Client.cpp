@@ -12,6 +12,7 @@
 #include <fstream>
 #include "../Public/GameOptions.h"
 
+bool bEOREnabled = true;
 bool bDisablePreEdits = false;
 inline void* (*SelectResetOG)(void*) = nullptr;
 inline void* (*SelectEditOG)(void*) = nullptr;
@@ -22,7 +23,7 @@ void* SelectEdit(void* a1)
 {
     void* result = SelectEditOG(a1);
 
-    if (GameOptions::bEditOnRelease && CompleteBuildingEditInteraction)
+    if (bEOREnabled && CompleteBuildingEditInteraction)
         CompleteBuildingEditInteraction(a1);
 
     return result;
@@ -32,13 +33,18 @@ void* SelectReset(void* a1)
 {
     void* result = SelectResetOG(a1);
 
-    if (GameOptions::bEditOnRelease && CompleteBuildingEditInteraction)
+    if (bEOREnabled && CompleteBuildingEditInteraction)
         CompleteBuildingEditInteraction(a1);
 
     return result;
 }
+// An edit press waiting out the hold time. Game thread only.
+static AFortPlayerControllerAthena* GPendingEdit = nullptr;
+static ULONGLONG GPendingEditAt = 0;
+
 static int32 ReflectedOffset(const UObject* Object, const char* Name);
 static std::wstring WideObjectName(const UObject* Object);
+static float ImageWidth(const UObject* Widget);
 static std::vector<const UObject*> FloatsOf(const UClass* Class);
 
 static bool IsEditing(AFortPlayerControllerAthena* Controller)
@@ -68,6 +74,13 @@ void PerformBuildingEditInteraction(AFortPlayerControllerAthena* _this)
     // Confirming or leaving an edit stays instant.
     if (PadEditHoldMs() > 0 && !IsEditing(_this))
     {
+        if (GameOptions::EditHoldMs > 0 && (GetAsyncKeyState('G') & 0x8000))
+        {
+            GPendingEdit = _this;
+            GPendingEditAt = GetTickCount64() + GameOptions::EditHoldMs;
+            return;
+        }
+
         XINPUT_STATE Pad{};
         if (GameOptions::GetPadOG && GameOptions::ReadPad(Pad) && Pad.Gamepad.wButtons)
             return;
@@ -488,9 +501,7 @@ static void SendPlacement(AFortPlayerControllerAthena* Controller, UClass* Class
 static void TurboBuildTick(ULONGLONG Now)
 {
     const bool bOn = GTurboBuild.load() && !GTurboBroken;
-    XINPUT_STATE Pad{};
-    const bool bHeld = bOn && GameOptions::bPadActive && GameOptions::ReadPad(Pad) &&
-                       Pad.Gamepad.bRightTrigger > 80 && GameHasFocus();
+    const bool bHeld = bOn && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 && GameHasFocus();
 
     if (!bHeld)
     {
@@ -1221,6 +1232,18 @@ static void EditHoldTick(ULONGLONG Now)
 {
     auto Controller = LocalController();
 
+    // Keyboard: G held for the whole hold time.
+    if (GPendingEdit)
+    {
+        if (!(GetAsyncKeyState('G') & 0x8000) || GPendingEdit != Controller)
+            GPendingEdit = nullptr;
+        else if (Now >= GPendingEditAt)
+        {
+            GPendingEdit = nullptr;
+            EditNow(Controller);
+        }
+    }
+
     // Controller: hold the chosen button to edit, press it once to confirm, tap it for its normal job.
     static bool bWasDown = false, bUsed = false;
     static ULONGLONG DownAt = 0;
@@ -1385,73 +1408,23 @@ static int DumpAimGuarded(const wchar_t* File)
     }
 }
 
-// Finds what the game calls its controller layouts, so Builder Pro can switch to Combat Pro.
-static int DumpLayoutList(const wchar_t* File)
-{
-    std::wofstream Out(File, std::ios::trunc);
-    if (!Out)
-        return -1;
-
-    int Written = 0;
-    for (int i = 0; i < TUObjectArray::Num() && Written < 3000; i++)
-    {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
-        if (!Object || !Object->Class)
-            continue;
-
-        const std::wstring Kind = WideObjectName((const UObject*)Object->Class);
-        const std::wstring Name = Lowered(WideObjectName(Object));
-
-        bool bMatch = false;
-        for (const wchar_t* Part : { L"combatpro", L"builderpro", L"controllerconfig", L"controllerpreset",
-                                     L"gamepad", L"inputpreset", L"keybind", L"clientsettings" })
-            bMatch |= Name.find(Part) != std::wstring::npos;
-
-        // A list of choices counts if one of the choices is a layout name.
-        std::wstring Choices;
-        if (Kind == L"Enum" || Kind == L"UserDefinedEnum")
-        {
-            auto& Names = *(TArray<TPair<FName, int64>>*)(__int64(Object) + 0x40);
-            for (int n = 0; n < Names.Num(); n++)
-            {
-                const auto Text = Names[n].Key().ToString();
-                const std::wstring Entry(Text.begin(), Text.end());
-                const std::wstring Lower = Lowered(Entry);
-                bMatch |= Lower.find(L"combat") != std::wstring::npos || Lower.find(L"builderpro") != std::wstring::npos;
-                Choices += L"    " + Entry + L"=" + std::to_wstring(Names[n].Value()) + L"\n";
-            }
-        }
-
-        if (!bMatch)
-            continue;
-
-        std::wstring Path = WideObjectName(Object);
-        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
-            Path = WideObjectName((const UObject*)Outer) + L"." + Path;
-
-        Out << Kind << L"  " << Path << L"\n" << Choices;
-        Written++;
-        Out.flush();
-    }
-    return Written;
-}
-
-static int DumpLayoutGuarded(const wchar_t* File)
-{
-    __try
-    {
-        return DumpLayoutList(File);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return -1;
-    }
-}
-
 // Clicks once when a build piece is pulled out or switched.
 static void BuildImmediatelyTick()
 {
     static UClass* LastClass = nullptr;
+    static bool bReleaseNext = false;
+
+    INPUT Input{};
+    Input.type = INPUT_MOUSE;
+
+    if (bReleaseNext)
+    {
+        Input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(1, &Input, sizeof(Input));
+        bReleaseNext = false;
+        return;
+    }
+
     auto Controller = LocalController();
     if (GameOptions::bBuilderPro || !GameOptions::bBuildImmediately || !Controller || !InBuildMode(Controller))
     {
@@ -1470,11 +1443,12 @@ static void BuildImmediatelyTick()
 
     LastClass = Class;
 
-    if (!GameOptions::GameIsForeground() || !GameOptions::bPadActive || !GameOptions::GetPadOG)
+    if (!GameOptions::GameIsForeground() || (GetAsyncKeyState(VK_LBUTTON) & 0x8000))
         return;
 
-    // Controller-only: briefly press RT instead of injecting a mouse click.
-    GameOptions::FireUntil = GetTickCount64() + 80;
+    Input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    SendInput(1, &Input, sizeof(Input));
+    bReleaseNext = true;
 }
 
 struct FBuildPiece
@@ -1524,15 +1498,6 @@ static void BuilderProTick(ULONGLONG Now)
     auto Controller = LocalController();
     const bool bBuilding = Controller && InBuildMode(Controller) && !IsEditing(Controller);
     GameOptions::bInBuild = bBuilding;
-
-    // Tells controller auto run whether the pawn is still sprinting (movement style 3).
-    int Sprint = -1;
-    const int32 PawnOffset = Controller ? ReflectedOffset(Controller, "Pawn") : -1;
-    UObject* Pawn = PawnOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)PawnOffset) : nullptr;
-    const int32 StyleOffset = Pawn ? ReflectedOffset(Pawn, "CurrentMovementStyle") : -1;
-    if (StyleOffset >= 0)
-        Sprint = GetFromOffset<uint8>(Pawn, (uint32)StyleOffset) == 3;
-    GameOptions::Sprinting = Sprint;
 
     XINPUT_STATE Pad{};
     const bool bPad = GameOptions::ReadPad(Pad);
@@ -1624,9 +1589,9 @@ static void AutoMaterialTick(ULONGLONG Now)
         return;
 
     XINPUT_STATE Pad{};
-    const bool bTrigger = !GameOptions::bBuilderPro &&
-        (GetTickCount64() < GameOptions::FireUntil || (GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger > 80));
-    if (!bTrigger)
+    const bool bTrigger = !GameOptions::bBuilderPro && GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger > 80;
+    const bool bMouse = !GTurboBuild.load() && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    if (!bTrigger && !bMouse)
         return;
 
     FindCreateBuildingParams(Controller);
@@ -1711,6 +1676,166 @@ static void BuildExtrasTick(ULONGLONG Now)
     }
 }
 
+// ---- every gun except snipers is less accurate ----
+static constexpr float kAccuracyKept = 0.35f;   // 65% less accurate: 0.35 of normal, so spread is 1 / 0.35 times wider
+static std::map<float*, float> GSpreadValues;   // every gun's spread values, with what to put back after a steady aim
+
+static void WidenWeaponSpread()
+{
+    static std::map<float*, float> Widened;   // every value we changed, with what we set it to
+
+    auto Struct = FindStruct("FortRangedWeaponStats");
+    if (!Struct)
+        return;
+
+    const uint32 Offsets[2] = { Struct->GetOffset("Spread"), Struct->GetOffset("SpreadDownsights") };
+    int Changed = 0;
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        if (Class != L"DataTable" && Class != L"CompositeDataTable")
+            continue;
+
+        if (WideObjectName(Object).find(L"RangedWeapons") == std::wstring::npos)
+            continue;
+
+        auto& Rows = *(TMap<FName, uint8*>*)(__int64(Object) + 0x30);
+        Rows.Search([&](FName& Key, uint8* Row)
+        {
+            const auto Name = Key.ToString();
+            if (!Row)
+                return false;
+
+            for (uint32 Offset : Offsets)
+                if (Offset != (uint32)-1 && Offset <= 0x1000)
+                    GSpreadValues.emplace((float*)(Row + Offset), 0.f);
+
+            // Only Spread is widened: SpreadDownsights multiplies it, so aiming is widened by the same amount.
+            if (Offsets[0] != (uint32)-1 && Offsets[0] <= 0x1000 && std::string(Name.c_str()).find("Sniper") == std::string::npos)
+            {
+                float* Value = (float*)(Row + Offsets[0]);
+                auto Done = Widened.find(Value);
+                if (*Value > 0.f && !(Done != Widened.end() && Done->second == *Value))
+                {
+                    *Value /= kAccuracyKept;
+                    Widened[Value] = *Value;
+                    Changed++;
+                }
+            }
+            return false;   // keep going through every row
+        });
+    }
+
+    if (Changed)
+        TellServer(L"non-sniper accuracy lowered by 65% (" + std::to_wstring(Changed) + L" values).");
+}
+
+// Looks again for a new pawn (new match or respawn), and until the tables have loaded.
+static void WeaponSpreadTick(ULONGLONG Now)
+{
+    static const void* LastPawn = nullptr;
+    static ULONGLONG LateCheckAt = 0;
+
+    auto Controller = LocalController();
+    const int32 PawnOffset = Controller ? ReflectedOffset(Controller, "Pawn") : -1;
+    const void* Pawn = PawnOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)PawnOffset) : nullptr;
+
+    if (Pawn && Pawn != LastPawn)
+    {
+        LastPawn = Pawn;
+        LateCheckAt = Now + 5000;
+        WidenWeaponSpread();
+    }
+    else if (LateCheckAt && Now >= LateCheckAt)
+    {
+        LateCheckAt = 0;
+        WidenWeaponSpread();
+    }
+}
+
+// ---- aim down sights and stand still for a second: the next shot is 100% accurate ----
+static void SetPerfectAim(bool bPerfect)
+{
+    static bool bApplied = false;
+    if (bPerfect == bApplied)
+        return;
+    bApplied = bPerfect;
+
+    for (auto& Entry : GSpreadValues)
+    {
+        if (bPerfect)
+        {
+            Entry.second = *Entry.first;
+            *Entry.first = 0.f;
+        }
+        else
+            *Entry.first = Entry.second;
+    }
+}
+
+static UObject* ObjectProperty(const UObject* From, const char* Name)
+{
+    const int32 Offset = From ? ReflectedOffset(From, Name) : -1;
+    return Offset >= 0 ? GetFromOffset<UObject*>(From, (uint32)Offset) : nullptr;
+}
+
+static void AimAccuracyTick(ULONGLONG Now)
+{
+    static const UObject* LastWeapon = nullptr;
+    static int32 LastAmmo = 0;
+    static ULONGLONG SteadySince = 0;
+    static bool bPerfect = false;
+
+    auto Controller = LocalController();
+    UObject* Pawn = ObjectProperty(Controller, "Pawn");
+    UObject* Weapon = ObjectProperty(Pawn, "CurrentWeapon");
+    UObject* Movement = ObjectProperty(Pawn, "CharacterMovement");
+
+    const int32 AmmoOffset = Weapon ? ReflectedOffset(Weapon, "AmmoCount") : -1;
+    const int32 Ammo = AmmoOffset >= 0 ? GetFromOffset<int32>(Weapon, (uint32)AmmoOffset) : 0;
+    const int32 VelocityOffset = Movement ? ReflectedOffset(Movement, "Velocity") : -1;
+
+    XINPUT_STATE Pad{};
+    const bool bPad = GameOptions::ReadPad(Pad);
+    const bool bAiming = (bPad && Pad.Gamepad.bLeftTrigger > 80) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    const bool bFiring = (bPad && Pad.Gamepad.bRightTrigger > 80) || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+
+    bool bStill = false;
+    if (VelocityOffset >= 0)
+    {
+        const float* V = &GetFromOffset<float>(Movement, (uint32)VelocityOffset);
+        bStill = V[0] * V[0] + V[1] * V[1] + V[2] * V[2] < 100.f;   // under 10 units a second
+    }
+
+    const bool bShot = Weapon == LastWeapon && Ammo < LastAmmo;
+    const bool bHolding = Weapon && Weapon == LastWeapon && !bShot && bAiming && bStill &&
+                          GameOptions::GameIsForeground() && !InBuildMode(Controller);
+    LastWeapon = Weapon;
+    LastAmmo = Ammo;
+
+    if (!bHolding)
+    {
+        SteadySince = 0;
+        bPerfect = false;
+    }
+    else if (!bPerfect)
+    {
+        if (bFiring)
+            SteadySince = 0;   // the second only counts while not shooting
+        else if (!SteadySince)
+            SteadySince = Now;
+        else if (Now - SteadySince >= 1000)
+            bPerfect = true;
+    }
+
+    SetPerfectAim(bPerfect);
+}
+
 // Writes the names of the health and shield HUD objects, so the right widgets can be resized.
 // What the game-thread code has managed to do, reported at the top of the HUD list.
 static unsigned long long GTickCount = 0;
@@ -1761,6 +1886,9 @@ static int DumpHudList(const wchar_t* File)
             for (auto Property : FloatsOf(Widget->Class))
                 Out << L"    " << WideObjectName(Property) << L"="
                     << GetFromOffset<float>(Widget, GetFromOffset<uint32>(Property, Offsets::Offset_Internal)) << L"\n";
+
+            if (const float Width = ImageWidth(Widget))
+                Out << L"    pictureWidth=" << Width << L"\n";
 
             const int32 Move = ReflectedOffset(Widget, "RenderTransform");
             if (Move >= 0)
@@ -1816,14 +1944,63 @@ static std::vector<const UObject*> FloatsOf(const UClass* Class)
     return All;
 }
 
-// The bar's tip is placed from a stored copy of the old width, so those copies get the new one.
-static void MatchBarTips(const UObject* Bar, float OldWidth, float NewWidth)
+// Width of an Image widget's picture, or 0 for anything else.
+static float ImageWidth(const UObject* Widget)
 {
-    for (auto Property : FloatsOf((const UClass*)Bar->Class))
+    static auto Brush = FindStruct("SlateBrush");
+    const int32 Offset = ReflectedOffset(Widget, "Brush");
+    const uint32 Size = Brush ? Brush->GetOffset("ImageSize") : (uint32)-1;
+    return Offset >= 0 && Size != (uint32)-1 ? GetFromOffset<float>(Widget, (uint32)Offset + Size) : 0.f;
+}
+
+// Hides the bright tip at the end of the health and shield fill: a thin picture, or one named like a tip.
+static void RemoveBarTips()
+{
+    static std::map<const UObject*, bool> Reported;
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
     {
-        float& Value = GetFromOffset<float>(Bar, GetFromOffset<uint32>(Property, Offsets::Offset_Internal));
-        if (Value > OldWidth - 0.5f && Value < OldWidth + 0.5f)
-            Value = NewWidth;
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"Image")
+            continue;
+
+        bool bBar = false, bLocal = false, bNumbers = false;
+        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
+        {
+            const std::wstring Name = WideObjectName((const UObject*)Outer);
+            bBar |= Name == L"HitPointBarHealth" || Name == L"HitPointBarShield";
+            bLocal |= Name == L"LocalPlayerHitPointInfo";
+            bNumbers |= Lowered(Name).find(L"text") != std::wstring::npos;
+        }
+        if (!bBar || !bLocal || bNumbers)
+            continue;
+
+        const std::wstring Name = Lowered(WideObjectName(Object));
+        const float Width = ImageWidth((const UObject*)Object);
+
+        bool bTip = Width > 0.f && Width <= 16.f;
+        for (const wchar_t* Part : { L"tip", L"edge", L"cap", L"leading", L"spark", L"marker" })
+            bTip |= Name.find(Part) != std::wstring::npos;
+        if (!bTip)
+            continue;
+
+        // Opacity, so that the HUD showing the widget again does not bring the tip back.
+        if (auto Function = ((UObject*)Object)->GetFunction("SetRenderOpacity"))
+        {
+            float Opacity = 0.f;
+            ((UObject*)Object)->ProcessEvent((UFunction*)Function, &Opacity);
+        }
+        else if (auto Hide = ((UObject*)Object)->GetFunction("SetVisibility"))
+        {
+            uint8 Collapsed = 1;
+            ((UObject*)Object)->ProcessEvent((UFunction*)Hide, &Collapsed);
+        }
+
+        if (!Reported[(const UObject*)Object])
+        {
+            Reported[(const UObject*)Object] = true;
+            TellServer(L"health bar tip hidden: " + WideObjectName(Object));
+        }
     }
 }
 
@@ -1833,7 +2010,6 @@ static void LongHealthBarsTick()
     constexpr float kScale = 503.f / 377.f;     // measured from the two 1080p screenshots
     static std::map<const UObject*, float> Applied;
     static const UClass* SizeBoxClass = nullptr;
-    static std::map<const UObject*, std::pair<float, float>> Widths;   // old and new
 
     for (int i = 0; i < TUObjectArray::Num(); i++)
     {
@@ -1852,15 +2028,11 @@ static void LongHealthBarsTick()
             continue;
 
         bool bBar = false, bLocal = false;
-        const UObject* Bar = nullptr;
         for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
         {
             const std::wstring Name = WideObjectName((const UObject*)Outer);
             if (Name == L"HitPointBarHealth" || Name == L"HitPointBarShield")
-            {
                 bBar = true;
-                Bar = (const UObject*)Outer;
-            }
             bLocal |= Name == L"LocalPlayerHitPointInfo";
         }
         if (!bBar || !bLocal)
@@ -1874,11 +2046,7 @@ static void LongHealthBarsTick()
         const float Width = GetFromOffset<float>(Object, (uint32)Offset);
         auto Found = Applied.find((const UObject*)Object);
         if (Found != Applied.end() && Found->second == Width)
-        {
-            const auto& Pair = Widths[(const UObject*)Object];
-            MatchBarTips(Bar, Pair.first, Pair.second);
             continue;
-        }
 
         // 503 covers a box that had no width of its own yet.
         float Wanted = Width > 0.f ? Width * kScale : 503.f;
@@ -1887,77 +2055,7 @@ static void LongHealthBarsTick()
         GBarBefore = Width;
         GBarAfter = GetFromOffset<float>(Object, (uint32)Offset);
         Applied[(const UObject*)Object] = GetFromOffset<float>(Object, (uint32)Offset);
-        Widths[(const UObject*)Object] = { Width > 0.f ? Width : 377.f, GBarAfter };
-        MatchBarTips(Bar, Width > 0.f ? Width : 377.f, GBarAfter);
     }
-}
-
-// Tells the player (console) and the host (server log) whether edit/reset on release is working here.
-// Runs on joining a server, and again whenever the F3 menu changes the setting.
-static void ReportEditOnRelease()
-{
-    static const void* LastDriver = nullptr;
-    static int LastOn = -1;
-
-    auto World = UWorld::GetWorld();
-    if (!World || !World->NetDriver || !LocalController())
-        return;
-
-    const int On = GameOptions::bEditOnRelease ? 1 : 0;
-    if ((const void*)World->NetDriver == LastDriver && On == LastOn)
-        return;
-
-    LastDriver = (const void*)World->NetDriver;
-    LastOn = On;
-
-    const bool bEdit = CompleteBuildingEditInteraction && SelectEditOG;
-    const bool bReset = CompleteBuildingEditInteraction && SelectResetOG;
-
-    const std::wstring Line = std::wstring(L"edit on release: ") + (!bEdit ? L"FAILED TO INSTALL" : On ? L"ON" : L"OFF (F3 menu)") +
-        L" | reset on release: " + (!bReset ? L"FAILED TO INSTALL" : On ? L"ON" : L"OFF (F3 menu)");
-
-    SayInConsole(Line);
-    TellServer(Line);
-}
-
-// Potato graphics: every quality group at its lowest, with the resolution from the slider.
-static void PotatoTick()
-{
-    static int Applied = 0;                 // 0 = the player's own settings, otherwise the percentage
-    static const void* LastWorld = nullptr;
-
-    auto World = UWorld::GetWorld();
-    if (!World)
-        return;
-
-    const int Wanted = GameOptions::bPotato ? GameOptions::PotatoPercent.load() : 0;
-    if (Wanted == Applied && (Wanted == 0 || (const void*)World == LastWorld))
-        return;
-
-    LastWorld = (const void*)World;
-    Applied = Wanted;
-
-    auto Run = [&](const std::wstring& Command)
-    {
-        UKismetSystemLibrary::ExecuteConsoleCommand(World, FString(Command.c_str()), nullptr);
-    };
-
-    if (Wanted)
-    {
-        for (const wchar_t* Group : { L"ViewDistance", L"AntiAliasing", L"Shadow", L"PostProcess", L"Texture", L"Effects", L"Foliage" })
-            Run(std::wstring(L"sg.") + Group + L"Quality 0");
-
-        Run(L"sg.ResolutionQuality " + std::to_wstring(Wanted));
-        return;
-    }
-
-    // Switched off: have the game apply the player's saved video settings again.
-    auto Default = (UObject*)DefaultObjImpl("GameUserSettings");
-    auto Get = Default ? Default->GetFunction("GetGameUserSettings") : nullptr;
-    auto Settings = Get ? Default->Call<UObject*>(Get) : nullptr;
-
-    if (auto Apply = Settings ? Settings->GetFunction("ApplyNonResolutionSettings") : nullptr)
-        Settings->ProcessEvent((UFunction*)Apply, nullptr);
 }
 
 static void GameThreadTick()
@@ -1968,15 +2066,22 @@ static void GameThreadTick()
 
     static ULONGLONG LastTurbo = 0, LastKillFeed = 0, LastStorm = 0, LastGliders = 0;
 
+    // The HUD is rebuilt between matches, so look for it again every couple of seconds.
+    static ULONGLONG LastBars = 0;
+    if (Now - LastBars >= 2000)
+    {
+        LastBars = Now;
+        GTickStage = 1;
+        LongHealthBarsTick();
+        RemoveBarTips();
+    }
+
     if (GFaultToReport)
     {
         GFaultToReport = false;
         TellServer(L"the client DLL's round-4 code hit a fault -- the killfeed lines and F7 turbo building are switched off for the "
                    L"rest of this game" + std::wstring(GStormReportBroken ? L" (and these reports too)" : L"") + L".");
     }
-
-    ReportEditOnRelease();
-    PotatoTick();
 
     if (const int Toggles = GTurboToggles.exchange(0))
     {
@@ -1997,6 +2102,8 @@ static void GameThreadTick()
         BuilderProTick(Now);
         AutoMaterialTick(Now);
         BuildExtrasTick(Now);
+        WeaponSpreadTick(Now);
+        AimAccuracyTick(Now);
         GTickStage = 6;
     }
 
@@ -2052,48 +2159,12 @@ static int GameThreadTickGuarded()
     }
 }
 
-// The long bars are for every player with this DLL, host or joined. They run on their own, so a fault in
-// some other feature can never switch them off.
-static void LongHealthBarsGuarded()
-{
-    static ULONGLONG LastBars = 0;
-    static int BarFaults = 0;
-
-    // The HUD is rebuilt between matches, so look for it again every couple of seconds.
-    const ULONGLONG Now = GetTickCount64();
-    if (BarFaults >= 10 || Now - LastBars < 2000)
-        return;
-    LastBars = Now;
-
-    __try
-    {
-        LongHealthBarsTick();
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        BarFaults++;
-    }
-}
-
 static void ProcessEventHook(UObject* Object, UFunction* Function, void* Params)
 {
     const DWORD GameThread = GGameThreadId.load(std::memory_order_relaxed);
 
-    if (GInOurCode || GameThread == 0 || !Function || GetCurrentThreadId() != GameThread)
+    if (GInOurCode || GFaults >= 3 || GameThread == 0 || !Function || GetCurrentThreadId() != GameThread)
         return ProcessEventOG(Object, Function, Params);
-
-    if (GFaults >= 3)
-    {
-        GameOptions::bInBuild = false;   // nothing updates it any more, so give LT back
-        GameOptions::Sprinting = -1;
-
-        ProcessEventOG(Object, Function, Params);
-
-        GInOurCode++;
-        LongHealthBarsGuarded();
-        GInOurCode--;
-        return;
-    }
 
     if (Params && Function->Name.ComparisonIndex == GNameClientMessage.ComparisonIndex)
     {
@@ -2112,7 +2183,6 @@ static void ProcessEventHook(UObject* Object, UFunction* Function, void* Params)
     ProcessEventOG(Object, Function, Params);
 
     GInOurCode++;
-    LongHealthBarsGuarded();
     const int TickFault = GameThreadTickGuarded();
     GInOurCode--;
 
@@ -2234,10 +2304,13 @@ void ClientThread()
 
         AskTheGameThreadForTheHook();
 
-        // Only a key held down right now, with the game focused, may flip an edit setting.
-        auto PressedInGame = [](int Key) { return (GetAsyncKeyState(Key) & 0x8000) && GameHasFocus(); };
+        if (!bPressed && GetAsyncKeyState(VK_F8))
+        {
+            bPressed = true;
 
-        if (!bPressed && PressedInGame(VK_F4))
+            bEOREnabled ^= 1;
+        }
+        else if (!bPressed && GetAsyncKeyState(VK_F4))
         {
             bPressed = true;
 
@@ -2265,7 +2338,7 @@ void ClientThread()
             GTurboToggles++;
         }
 
-        else if (!GetAsyncKeyState(VK_F4) && !GetAsyncKeyState(VK_F5) && !GetAsyncKeyState(VK_F7))
+        else if (!GetAsyncKeyState(VK_F8) && !GetAsyncKeyState(VK_F4) && !GetAsyncKeyState(VK_F5) && !GetAsyncKeyState(VK_F7))
             bPressed = false;
 
         Sleep(33);
@@ -2422,6 +2495,5 @@ void Client::Init()
     CreateThread(0, 0, (LPTHREAD_START_ROUTINE)ClientThread, 0, 0, 0);
     GameOptions::DumpHud = DumpHudGuarded;
     GameOptions::DumpAim = DumpAimGuarded;
-    GameOptions::DumpLayout = DumpLayoutGuarded;
     CreateThread(0, 0, GameOptions::Run, 0, 0, 0);
 }

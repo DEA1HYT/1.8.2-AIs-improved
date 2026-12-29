@@ -12,7 +12,6 @@
 #include <fstream>
 #include "../Public/GameOptions.h"
 
-bool bEOREnabled = true;
 bool bDisablePreEdits = false;
 inline void* (*SelectResetOG)(void*) = nullptr;
 inline void* (*SelectEditOG)(void*) = nullptr;
@@ -23,7 +22,7 @@ void* SelectEdit(void* a1)
 {
     void* result = SelectEditOG(a1);
 
-    if (bEOREnabled && CompleteBuildingEditInteraction)
+    if (GameOptions::bEditOnRelease && CompleteBuildingEditInteraction)
         CompleteBuildingEditInteraction(a1);
 
     return result;
@@ -33,7 +32,7 @@ void* SelectReset(void* a1)
 {
     void* result = SelectResetOG(a1);
 
-    if (bEOREnabled && CompleteBuildingEditInteraction)
+    if (GameOptions::bEditOnRelease && CompleteBuildingEditInteraction)
         CompleteBuildingEditInteraction(a1);
 
     return result;
@@ -1893,6 +1892,74 @@ static void LongHealthBarsTick()
     }
 }
 
+// Tells the player (console) and the host (server log) whether edit/reset on release is working here.
+// Runs on joining a server, and again whenever the F3 menu changes the setting.
+static void ReportEditOnRelease()
+{
+    static const void* LastDriver = nullptr;
+    static int LastOn = -1;
+
+    auto World = UWorld::GetWorld();
+    if (!World || !World->NetDriver || !LocalController())
+        return;
+
+    const int On = GameOptions::bEditOnRelease ? 1 : 0;
+    if ((const void*)World->NetDriver == LastDriver && On == LastOn)
+        return;
+
+    LastDriver = (const void*)World->NetDriver;
+    LastOn = On;
+
+    const bool bEdit = CompleteBuildingEditInteraction && SelectEditOG;
+    const bool bReset = CompleteBuildingEditInteraction && SelectResetOG;
+
+    const std::wstring Line = std::wstring(L"edit on release: ") + (!bEdit ? L"FAILED TO INSTALL" : On ? L"ON" : L"OFF (F3 menu)") +
+        L" | reset on release: " + (!bReset ? L"FAILED TO INSTALL" : On ? L"ON" : L"OFF (F3 menu)");
+
+    SayInConsole(Line);
+    TellServer(Line);
+}
+
+// Potato graphics: every quality group at its lowest, with the resolution from the slider.
+static void PotatoTick()
+{
+    static int Applied = 0;                 // 0 = the player's own settings, otherwise the percentage
+    static const void* LastWorld = nullptr;
+
+    auto World = UWorld::GetWorld();
+    if (!World)
+        return;
+
+    const int Wanted = GameOptions::bPotato ? GameOptions::PotatoPercent.load() : 0;
+    if (Wanted == Applied && (Wanted == 0 || (const void*)World == LastWorld))
+        return;
+
+    LastWorld = (const void*)World;
+    Applied = Wanted;
+
+    auto Run = [&](const std::wstring& Command)
+    {
+        UKismetSystemLibrary::ExecuteConsoleCommand(World, FString(Command.c_str()), nullptr);
+    };
+
+    if (Wanted)
+    {
+        for (const wchar_t* Group : { L"ViewDistance", L"AntiAliasing", L"Shadow", L"PostProcess", L"Texture", L"Effects", L"Foliage" })
+            Run(std::wstring(L"sg.") + Group + L"Quality 0");
+
+        Run(L"sg.ResolutionQuality " + std::to_wstring(Wanted));
+        return;
+    }
+
+    // Switched off: have the game apply the player's saved video settings again.
+    auto Default = (UObject*)DefaultObjImpl("GameUserSettings");
+    auto Get = Default ? Default->GetFunction("GetGameUserSettings") : nullptr;
+    auto Settings = Get ? Default->Call<UObject*>(Get) : nullptr;
+
+    if (auto Apply = Settings ? Settings->GetFunction("ApplyNonResolutionSettings") : nullptr)
+        Settings->ProcessEvent((UFunction*)Apply, nullptr);
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -1907,6 +1974,9 @@ static void GameThreadTick()
         TellServer(L"the client DLL's round-4 code hit a fault -- the killfeed lines and F7 turbo building are switched off for the "
                    L"rest of this game" + std::wstring(GStormReportBroken ? L" (and these reports too)" : L"") + L".");
     }
+
+    ReportEditOnRelease();
+    PotatoTick();
 
     if (const int Toggles = GTurboToggles.exchange(0))
     {
@@ -2164,13 +2234,10 @@ void ClientThread()
 
         AskTheGameThreadForTheHook();
 
-        if (!bPressed && GetAsyncKeyState(VK_F8))
-        {
-            bPressed = true;
+        // Only a key held down right now, with the game focused, may flip an edit setting.
+        auto PressedInGame = [](int Key) { return (GetAsyncKeyState(Key) & 0x8000) && GameHasFocus(); };
 
-            bEOREnabled ^= 1;
-        }
-        else if (!bPressed && GetAsyncKeyState(VK_F4))
+        if (!bPressed && PressedInGame(VK_F4))
         {
             bPressed = true;
 
@@ -2198,7 +2265,7 @@ void ClientThread()
             GTurboToggles++;
         }
 
-        else if (!GetAsyncKeyState(VK_F8) && !GetAsyncKeyState(VK_F4) && !GetAsyncKeyState(VK_F5) && !GetAsyncKeyState(VK_F7))
+        else if (!GetAsyncKeyState(VK_F4) && !GetAsyncKeyState(VK_F5) && !GetAsyncKeyState(VK_F7))
             bPressed = false;
 
         Sleep(33);

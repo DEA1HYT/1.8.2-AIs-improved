@@ -40,12 +40,12 @@ namespace LootControl
 
     using FRates = std::map<std::string, FItem>;
 
-    // One "ItemID rate rate rate rate rate" line.
-    inline void ParseRateLine(std::istream& Stream, FRates& Into)
+    // Load saved rates. Parsing is kept local here to avoid exposing a helper
+    // function in this header's namespace.
+    inline FRates ReadSaved()
     {
-        FItem Item;
-        Stream >> Item.Id;
-        for (int& Rate : Item.Rate)
-            Stream >> Rate;
-        if (!Stream)
-            return;
+        FRates Saved;
+        std::ifstream In(SavePath());
+        std::string Line;
+        while (std::getline(In, Line))
+        {

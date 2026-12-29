@@ -1,10 +1,10 @@
-#include "pch.h"
-#include "FortCheatManager.h"
-#include "FortInventory.h"
-#include "FortPlayerPawnAthena.h"
-#include "FortPlayerStateAthena.h"
-#include "FortQuestManager.h"
-#include "FortVolume.h"
+#include "../../pch.h"
+#include "../Public/FortCheatManager.h"
+#include "../Public/FortInventory.h"
+#include "../Public/FortPlayerPawnAthena.h"
+#include "../Public/FortPlayerStateAthena.h"
+#include "../Public/FortQuestManager.h"
+#include "../Public/FortVolume.h"
 #include "GameplayTagContainer.h"
 
 class UAthenaPickaxeItemDefinition : public UFortItemDefinition

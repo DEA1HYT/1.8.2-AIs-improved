@@ -38,10 +38,6 @@ void* SelectReset(void* a1)
 
     return result;
 }
-// An edit press waiting out the hold time. Game thread only.
-static AFortPlayerControllerAthena* GPendingEdit = nullptr;
-static ULONGLONG GPendingEditAt = 0;
-
 static int32 ReflectedOffset(const UObject* Object, const char* Name);
 static std::wstring WideObjectName(const UObject* Object);
 static std::vector<const UObject*> FloatsOf(const UClass* Class);
@@ -73,13 +69,6 @@ void PerformBuildingEditInteraction(AFortPlayerControllerAthena* _this)
     // Confirming or leaving an edit stays instant.
     if (PadEditHoldMs() > 0 && !IsEditing(_this))
     {
-        if (GameOptions::EditHoldMs > 0 && (GetAsyncKeyState('G') & 0x8000))
-        {
-            GPendingEdit = _this;
-            GPendingEditAt = GetTickCount64() + GameOptions::EditHoldMs;
-            return;
-        }
-
         XINPUT_STATE Pad{};
         if (GameOptions::GetPadOG && GameOptions::ReadPad(Pad) && Pad.Gamepad.wButtons)
             return;
@@ -500,7 +489,9 @@ static void SendPlacement(AFortPlayerControllerAthena* Controller, UClass* Class
 static void TurboBuildTick(ULONGLONG Now)
 {
     const bool bOn = GTurboBuild.load() && !GTurboBroken;
-    const bool bHeld = bOn && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 && GameHasFocus();
+    XINPUT_STATE Pad{};
+    const bool bHeld = bOn && GameOptions::bPadActive && GameOptions::ReadPad(Pad) &&
+                       Pad.Gamepad.bRightTrigger > 80 && GameHasFocus();
 
     if (!bHeld)
     {
@@ -1231,18 +1222,6 @@ static void EditHoldTick(ULONGLONG Now)
 {
     auto Controller = LocalController();
 
-    // Keyboard: G held for the whole hold time.
-    if (GPendingEdit)
-    {
-        if (!(GetAsyncKeyState('G') & 0x8000) || GPendingEdit != Controller)
-            GPendingEdit = nullptr;
-        else if (Now >= GPendingEditAt)
-        {
-            GPendingEdit = nullptr;
-            EditNow(Controller);
-        }
-    }
-
     // Controller: hold the chosen button to edit, press it once to confirm, tap it for its normal job.
     static bool bWasDown = false, bUsed = false;
     static ULONGLONG DownAt = 0;
@@ -1474,19 +1453,6 @@ static int DumpLayoutGuarded(const wchar_t* File)
 static void BuildImmediatelyTick()
 {
     static UClass* LastClass = nullptr;
-    static bool bReleaseNext = false;
-
-    INPUT Input{};
-    Input.type = INPUT_MOUSE;
-
-    if (bReleaseNext)
-    {
-        Input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-        SendInput(1, &Input, sizeof(Input));
-        bReleaseNext = false;
-        return;
-    }
-
     auto Controller = LocalController();
     if (GameOptions::bBuilderPro || !GameOptions::bBuildImmediately || !Controller || !InBuildMode(Controller))
     {
@@ -1505,19 +1471,11 @@ static void BuildImmediatelyTick()
 
     LastClass = Class;
 
-    if (!GameOptions::GameIsForeground() || (GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+    if (!GameOptions::GameIsForeground() || !GameOptions::bPadActive || !GameOptions::GetPadOG)
         return;
 
-    // On controller, press RT instead of clicking the mouse.
-    if (GameOptions::bPadActive && GameOptions::GetPadOG)
-    {
-        GameOptions::FireUntil = GetTickCount64() + 80;
-        return;
-    }
-
-    Input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    SendInput(1, &Input, sizeof(Input));
-    bReleaseNext = true;
+    // Controller-only: briefly press RT instead of injecting a mouse click.
+    GameOptions::FireUntil = GetTickCount64() + 80;
 }
 
 struct FBuildPiece
@@ -1669,8 +1627,7 @@ static void AutoMaterialTick(ULONGLONG Now)
     XINPUT_STATE Pad{};
     const bool bTrigger = !GameOptions::bBuilderPro &&
         (GetTickCount64() < GameOptions::FireUntil || (GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger > 80));
-    const bool bMouse = !GTurboBuild.load() && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-    if (!bTrigger && !bMouse)
+    if (!bTrigger)
         return;
 
     FindCreateBuildingParams(Controller);

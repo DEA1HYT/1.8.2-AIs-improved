@@ -18,10 +18,31 @@ namespace GameOptions
     inline std::atomic<bool> bSprintByDefault{ false };
     inline std::atomic<int> EditHoldMs{ 0 };
     inline std::atomic<bool> bBuilderPro{ false };
+    inline std::atomic<int> EditButton{ 0 };         // index into EditButtons
     inline HWND Menu = nullptr;
+
+    // Buttons that can be the controller edit button when there is a hold time.
+    inline constexpr WORD EditButtons[] = { XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_GAMEPAD_A,
+        XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_DPAD_DOWN };
+    inline constexpr const wchar_t* EditButtonNames[] = { L"B", L"X", L"Y", L"A", L"L3 (left stick)", L"R3 (right stick)", L"D-pad down" };
+    inline constexpr int EditButtonCount = 7;
 
     // Set by Client.cpp. Writes the list to the file and returns how many lines, or -1 if it failed.
     inline int (*DumpHud)(const wchar_t* Path) = nullptr;
+
+    inline int (*DumpAim)(const wchar_t* Path) = nullptr;
+
+    inline void RunAimDump()
+    {
+        wchar_t Desktop[MAX_PATH] = L".";
+        SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, Desktop);
+        const std::wstring Path = std::wstring(Desktop) + L"\\FourEZeroH_aim.txt";
+
+        const int Lines = DumpAim ? DumpAim(Path.c_str()) : -1;
+        const std::wstring Text = Lines < 0 ? L"The list could not be written to:\n" + Path
+            : L"Wrote " + std::to_wstring(Lines) + L" lines to:\n" + Path;
+        MessageBoxW(Menu, Text.c_str(), L"Aim assist list", MB_OK | MB_TOPMOST);
+    }
 
     inline void RunHudDump()
     {
@@ -34,7 +55,10 @@ namespace GameOptions
             : L"Wrote " + std::to_wstring(Lines) + L" lines to:\n" + Path;
         MessageBoxW(Menu, Text.c_str(), L"HUD list", MB_OK | MB_TOPMOST);
     }
-    inline std::atomic<bool> bInBuild{ false };      // written by the game thread
+    inline std::atomic<bool> bInBuild{ false };      // building and not editing; written by the game thread
+    inline std::atomic<bool> bOwnEdit{ false };      // the edit button is handled by us; written by the game thread
+    inline std::atomic<ULONGLONG> TapUntil{ 0 };     // a short edit-button press is handed back to the game
+    inline std::atomic<WORD> TapButton{ 0 };
 
     // The game's XInputGetState, once hooked.
     using FGetPad = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
@@ -46,16 +70,37 @@ namespace GameOptions
         return (GetPadOG ? GetPadOG(0, &Pad) : XInputGetState(0, &Pad)) == ERROR_SUCCESS;
     }
 
-    // While building, hide the four build buttons from the game so it doesn't also act on them.
+    // Keeps a control away from the game while we own it, and until it is let go afterwards,
+    // so a trigger still held when build mode ends does not fire the weapon.
+    inline bool Hide(bool bOwn, bool bPressed, bool& bLatched)
+    {
+        const bool bHide = bOwn || (bLatched && bPressed);
+        bLatched = bHide && bPressed;
+        return bHide;
+    }
+
+    // Our controller layout: the game never sees the controls that we act on ourselves.
     inline DWORD WINAPI GetPadHook(DWORD User, XINPUT_STATE* Pad)
     {
         const DWORD Result = GetPadOG(User, Pad);
-        if (Result == ERROR_SUCCESS && Pad && User == 0 && bBuilderPro && bInBuild)
-        {
-            Pad->Gamepad.bLeftTrigger = 0;
-            Pad->Gamepad.bRightTrigger = 0;
-            Pad->Gamepad.wButtons &= ~(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER);
-        }
+        if (Result != ERROR_SUCCESS || !Pad || User != 0)
+            return Result;
+
+        auto& Game = Pad->Gamepad;
+        static bool bLT = false, bRT = false, bLB = false, bRB = false, bEdit = false;
+        const bool bBuild = bBuilderPro && bInBuild;
+
+        if (Hide(bBuild, Game.bLeftTrigger > 0, bLT)) Game.bLeftTrigger = 0;
+        if (Hide(bBuild, Game.bRightTrigger > 0, bRT)) Game.bRightTrigger = 0;
+        if (Hide(bBuild, (Game.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, bLB)) Game.wButtons &= ~XINPUT_GAMEPAD_LEFT_SHOULDER;
+        if (Hide(bBuild, (Game.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, bRB)) Game.wButtons &= ~XINPUT_GAMEPAD_RIGHT_SHOULDER;
+
+        const WORD Edit = EditButtons[EditButton];
+        if (Hide(bOwnEdit, (Game.wButtons & Edit) != 0, bEdit)) Game.wButtons &= ~Edit;
+
+        if (GetTickCount64() < TapUntil)
+            Game.wButtons |= TapButton;
+
         return Result;
     }
 
@@ -104,6 +149,8 @@ namespace GameOptions
         bSprintByDefault = Read(L"SprintByDefault") != 0;
         EditHoldMs = Read(L"EditHoldMs");
         bBuilderPro = Read(L"BuilderPro") != 0;
+        const int Button = Read(L"EditButton");
+        EditButton = (Button >= 0 && Button < EditButtonCount) ? Button : 0;
     }
 
     inline void Save()
@@ -118,6 +165,7 @@ namespace GameOptions
         Write(L"SprintByDefault", bSprintByDefault);
         Write(L"EditHoldMs", EditHoldMs);
         Write(L"BuilderPro", bBuilderPro);
+        Write(L"EditButton", EditButton);
     }
 
     // Sprinting is done by holding Left Shift for the player.
@@ -185,6 +233,13 @@ namespace GameOptions
             else if (Id == 3) bSprintByDefault = Checked();
             else if (Id == 5) bBuilderPro = Checked();
             else if (Id == 6) RunHudDump();
+            else if (Id == 8) RunAimDump();
+            else if (Id == 7 && HIWORD(WParam) == CBN_SELCHANGE)
+            {
+                const auto Picked = SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
+                if (Picked >= 0 && Picked < EditButtonCount)
+                    EditButton = (int)Picked;
+            }
             else if (Id == 4 && HIWORD(WParam) == CBN_SELCHANGE)
             {
                 const auto Picked = SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
@@ -214,7 +269,7 @@ namespace GameOptions
         RegisterClassW(&Class);
 
         Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F8)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 300, nullptr, nullptr, Class.hInstance, nullptr);
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 370, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -237,7 +292,14 @@ namespace GameOptions
         Box(L"Builder Pro (controller)", 96, 5, bBuilderPro);
         Add(L"STATIC", L"Edit hold time", 0, 132, 18, 0);
 
-        Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 190, 28, 6);
+        Add(L"STATIC", L"Controller edit button (with hold time)", 0, 184, 18, 0);
+        HWND Buttons = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 204, 200, 7);
+        for (int i = 0; i < EditButtonCount; i++)
+            SendMessageW(Buttons, CB_ADDSTRING, 0, (LPARAM)EditButtonNames[i]);
+        SendMessageW(Buttons, CB_SETCURSEL, EditButton, 0);
+
+        Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 242, 28, 6);
+        Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 278, 28, 8);
 
         HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 152, 160, 4);
         int Selected = 0;

@@ -1731,7 +1731,7 @@ static bool GPerfectAim = false;                // spread is zeroed for a steady
 
 // What happened, shown on the first line of the F3 HUD list.
 static int GSpreadGuns = 0, GSpreadWritten = 0, GSpreadBad = 0;
-static int GStepFaults[16] = {};
+static int GStepFaults[17] = {};
 static int GMapFunction = 0, GMapLoaded = 0, GMapMaterials = 0;   // for the F3 list
 
 // A gun's link to its row in a stats table.
@@ -2690,6 +2690,12 @@ static int DumpHudList(const wchar_t* File)
                 Out.flush();
             }
     }
+
+    // What draws the item cards, for turning the rarity gradient sideways. Last, so a crash here loses nothing above.
+    Out.flush();
+    DumpCardUsers(Out);
+    DumpMaterialPictures(Out);
+    DumpCardMaterials(Out);
     return Written;
 }
 
@@ -3170,7 +3176,7 @@ static void RunStep(int Index, const wchar_t* Name, void (*Step)(ULONGLONG), ULO
 
     // A step that keeps crashing rests for 30 seconds and is then tried again, so that a few crashes
     // (while a map is loading, say) do not switch an option off until the game is restarted.
-    static ULONGLONG RestUntil[16] = {};
+    static ULONGLONG RestUntil[17] = {};
     if (Now < RestUntil[Index] || !StepFaulted(Step, Now))
         return;
     if (Faults[Index] >= 2)
@@ -3313,9 +3319,14 @@ static void SetTextureParameter(UObject* Material, FName Name, UObject* Value)
         Material->ProcessEvent((UFunction*)Function, &Set);
 }
 
+// When each picture was asked for, or 0 if no download is on its way.
+static ULONGLONG GMapAskedAt = 0;
+static bool IconOnItsWay();
+
 static void MapTextureTick(ULONGLONG Now)
 {
-    static ULONGLONG LastRun = 0, AskedAt = 0;
+    static ULONGLONG LastRun = 0;
+    ULONGLONG& AskedAt = GMapAskedAt;
     static UObject* Picture = nullptr;
     static std::unordered_set<const UObject*> Before;
     static int Attempts = 0, HitsBefore = 0;
@@ -3327,7 +3338,7 @@ static void MapTextureTick(ULONGLONG Now)
 
     if (!Picture && !AskedAt)
     {
-        if (Attempts >= 3)
+        if (Attempts >= 3 || IconOnItsWay())
             return;
 
         const int Port = MapServer::Start();
@@ -3421,6 +3432,171 @@ static void MapTextureTick(ULONGLONG Now)
     }
 }
 
+// ---- your own icons ----
+// Downloaded the same way as the map picture, one at a time so the new pictures can be told apart.
+struct FIconDownload
+{
+    const wchar_t* File;
+    int (*Hits)();
+    UObject* Picture = nullptr;
+    ULONGLONG AskedAt = 0;
+    std::unordered_set<const UObject*> Before;
+    int Attempts = 0, HitsBefore = 0;
+};
+
+static FIconDownload GPlayersIcon{ L"FourEZeroH_players.png", MapServer::IconHits };
+static FIconDownload GArrowIcon{ L"FourEZeroH_arrow.png", MapServer::ArrowHits };
+
+static bool IconOnItsWay()
+{
+    return GPlayersIcon.AskedAt || GArrowIcon.AskedAt;
+}
+
+// Moves a download along. True once the picture is there.
+static bool FetchIcon(FIconDownload& Icon, ULONGLONG Now)
+{
+    if (Icon.Picture)
+        return true;
+
+    if (!Icon.AskedAt)
+    {
+        if (Icon.Attempts >= 3 || GMapAskedAt || GPlayersIcon.AskedAt || GArrowIcon.AskedAt)
+            return false;
+
+        const int Port = MapServer::Start();
+        auto Class = (UClass*)TUObjectArray::FindObject("AsyncTaskDownloadImage", 0x20);
+        UObject* Library = Class ? (UObject*)Class->GetDefaultObj() : nullptr;
+        auto Download = Library ? Library->GetFunction("DownloadImage") : nullptr;
+
+        if (!Port || !Download)
+        {
+            Icon.Attempts = 3;
+            TellServer(std::wstring(L"icon: could not start the download of ") + Icon.File);
+            return false;
+        }
+
+        Icon.Attempts++;
+        Icon.Before = DownloadedPictures();
+        Icon.HitsBefore = Icon.Hits();
+
+        const std::wstring Url = L"http://127.0.0.1:" + std::to_wstring(Port) + L"/" + Icon.File;
+        struct
+        {
+            FString Url;
+            UObject* Result;
+        } Params{ FString(Url.c_str()), nullptr };
+
+        Library->ProcessEvent((UFunction*)Download, &Params);
+        Icon.AskedAt = Now;
+        return false;
+    }
+
+    if (Icon.Hits() > Icon.HitsBefore)
+    {
+        std::vector<const UObject*> New;
+        for (auto Found : DownloadedPictures())
+            if (!Icon.Before.count(Found))
+                New.push_back(Found);
+
+        if (New.size() == 1)
+            Icon.Picture = (UObject*)New[0];
+    }
+
+    if (Icon.Picture)
+    {
+        // Kept for the whole game, or it is thrown away between matches.
+        TUObjectArray::GetItemByIndex(Icon.Picture->Index)->Flags |= 0x40000000;
+        Icon.AskedAt = 0;
+        return true;
+    }
+
+    if (Now - Icon.AskedAt > 15000)
+    {
+        Icon.AskedAt = 0;
+        if (Icon.Attempts >= 3)
+            TellServer(std::wstring(L"icon: the game made no picture from ") + Icon.File);
+    }
+    return false;
+}
+
+static uint32 BrushResourceOffset()
+{
+    static auto Brush = FindStruct("SlateBrush");
+    return Brush ? Brush->GetOffset("ResourceObject") : (uint32)-1;
+}
+
+// The icon next to the players-left number.
+static void PlayerIconTick(ULONGLONG Now)
+{
+    static ULONGLONG LastRun = 0;
+
+    if (Now - LastRun < (GPlayersIcon.AskedAt ? 100u : 2000u) || !LocalController() || !TakeScanTurn(Now))
+        return;
+    LastRun = Now;
+
+    const uint32 Resource = BrushResourceOffset();
+    if (!FetchIcon(GPlayersIcon, Now) || Resource == (uint32)-1)
+        return;
+    UObject* Icon = GPlayersIcon.Picture;
+
+    // Checked every time, as the HUD is rebuilt between matches and may put its own icon back.
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || WideObjectName((const UObject*)Object) != L"PlayersOrTeamsLeftImage")
+            continue;
+
+        const int32 Offset = ReflectedOffset((const UObject*)Object, "Brush");
+        if (Offset < 0 || GetFromOffset<UObject*>((const UObject*)Object, (uint32)Offset + Resource) == Icon)
+            continue;
+
+        // The live HUD only, not the template it is copied from.
+        bool bLive = false;
+        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
+        {
+            const UObject* Holder = (const UObject*)Outer;
+            bLive |= Holder->Class && WideObjectName((const UObject*)Holder->Class) == L"AthenaPlayersLeftWidget_C";
+        }
+        if (!bLive)
+            continue;
+
+        if (auto Function = Object->GetFunction("SetBrushFromTextureDynamic"))
+        {
+            struct
+            {
+                UObject* Texture;
+                bool bMatchSize;   // false keeps the size of the original icon
+            } Set{ Icon, false };
+            Object->ProcessEvent((UFunction*)Function, &Set);
+        }
+    }
+}
+
+// Your own arrow on the map. Only your pawn's brush is changed, so other players keep theirs.
+static void MapArrowTick(ULONGLONG Now)
+{
+    static ULONGLONG LastRun = 0;
+
+    // Often, so a new pawn (new match or respawn) gets the icon quickly. No object scan is needed once loaded.
+    if (Now - LastRun < (GArrowIcon.AskedAt ? 100u : 250u))
+        return;
+    LastRun = Now;
+
+    auto Controller = LocalController();
+    if (!Controller || (!GArrowIcon.Picture && !TakeScanTurn(Now)) || !FetchIcon(GArrowIcon, Now))
+        return;
+
+    const int32 PawnOffset = ReflectedOffset((const UObject*)Controller, "Pawn");
+    UObject* Pawn = PawnOffset >= 0 ? GetFromOffset<UObject*>((const UObject*)Controller, (uint32)PawnOffset) : nullptr;
+    const uint32 Resource = BrushResourceOffset();
+    if (!Pawn || Resource == (uint32)-1)
+        return;
+
+    const int32 Offset = ReflectedOffset((const UObject*)Pawn, "MiniMapIconBrush");
+    if (Offset >= 0)
+        *(UObject**)(__int64(Pawn) + Offset + Resource) = GArrowIcon.Picture;
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -3476,6 +3652,8 @@ static void GameThreadTick()
         RunStep(12, L"ScarFireRateTick", ScarFireRateTick, Now);
         RunStep(13, L"MapTextureTick", MapTextureTick, Now);
         RunStep(14, L"Gameplay16Tick", Gameplay16Tick, Now);
+        RunStep(15, L"PlayerIconTick", PlayerIconTick, Now);
+        RunStep(16, L"MapArrowTick", MapArrowTick, Now);
         GTickStage = 6;
     }
 

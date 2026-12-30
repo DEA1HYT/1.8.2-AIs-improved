@@ -6,6 +6,7 @@
 #include <thread>
 #include "../Public/MapPicture.h"
 #include "../Public/PlayerIcon.h"
+#include "../Public/RarityPictures.h"
 #include "../Public/MapServer.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -15,6 +16,7 @@ namespace
     std::atomic<int> GHits{ 0 };
     std::atomic<int> GIconHits{ 0 };
     std::atomic<int> GArrowHits{ 0 };
+    std::atomic<int> GRarityHits[5]{};
 
     bool SendAll(SOCKET Client, const char* Data, int Size)
     {
@@ -70,6 +72,18 @@ namespace
                     Count = &GArrowHits;
                 }
 
+                const unsigned char* Rarities[5] = { kRarity0, kRarity1, kRarity2, kRarity3, kRarity4 };
+                const int RaritySizes[5] = { (int)sizeof(kRarity0), (int)sizeof(kRarity1), (int)sizeof(kRarity2),
+                    (int)sizeof(kRarity3), (int)sizeof(kRarity4) };
+                for (int n = 0; n < 5; n++)
+                    if (Line.find("FourEZeroH_rarity" + std::to_string(n) + ".png") != std::string::npos)
+                    {
+                        Body = (const char*)Rarities[n];
+                        Size = RaritySizes[n];
+                        Type = "image/png";
+                        Count = &GRarityHits[n];
+                    }
+
                 const std::string Header = std::string("HTTP/1.1 200 OK\r\nContent-Type: ") + Type +
                     "\r\nContent-Length: " + std::to_string(Size) + "\r\nConnection: close\r\n\r\n";
 
@@ -124,6 +138,11 @@ int MapServer::Hits()
 int MapServer::IconHits()
 {
     return GIconHits;
+}
+
+int MapServer::RarityHits(int Rarity)
+{
+    return GRarityHits[Rarity];
 }
 
 int MapServer::ArrowHits()

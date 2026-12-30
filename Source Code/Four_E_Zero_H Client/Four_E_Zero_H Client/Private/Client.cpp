@@ -2116,10 +2116,15 @@ static void DumpCardMaterials(std::wofstream& Out)
 
         const std::wstring Name = WideObjectName((const UObject*)Object);
         const std::wstring ParentName = Parent ? WideObjectName(Parent) : L"";
-        if ((Name + ParentName).find(L"Card") == std::wstring::npos)
+        // Every material made while the game runs, as any of them may be the rarity background.
+        if (Class != L"MaterialInstanceDynamic" && (Name + ParentName).find(L"Card") == std::wstring::npos)
             continue;
 
-        Out << L"MATERIAL " << Name << L" parent=" << ParentName << L"\n";
+        std::wstring Path = Name;
+        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
+            Path = WideObjectName((const UObject*)Outer) + L"." + Path;
+
+        Out << L"MATERIAL " << Path << L" parent=" << ParentName << L"\n";
 
         for (const auto& List : Lists)
         {
@@ -2153,6 +2158,46 @@ static void DumpCardMaterials(std::wofstream& Out)
     }
 }
 
+// Which on-screen pictures are drawn by a material, listed first so that the line limit cannot cut them off.
+static void DumpMaterialPictures(std::wofstream& Out)
+{
+    static auto Brush = FindStruct("SlateBrush");
+    const uint32 Resource = Brush ? Brush->GetOffset("ResourceObject") : (uint32)-1;
+    if (Resource == (uint32)-1)
+        return;
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        const bool bBorder = Class == L"Border" || Class == L"CommonBorder";
+        if (!bBorder && Class != L"Image" && Class != L"CommonImage")
+            continue;
+
+        const int32 BrushOffset = ReflectedOffset((const UObject*)Object, bBorder ? "Background" : "Brush");
+        if (BrushOffset < 0)
+            continue;
+
+        const UObject* Drawn = GetFromOffset<UObject*>((const UObject*)Object, (uint32)BrushOffset + Resource);
+        if (!Drawn || !Drawn->Class || WideObjectName((const UObject*)Drawn->Class).find(L"Material") == std::wstring::npos)
+            continue;
+
+        std::wstring Path = WideObjectName((const UObject*)Object);
+        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
+            Path = WideObjectName((const UObject*)Outer) + L"." + Path;
+
+        // Live widgets only, not the templates they are copied from.
+        if (Path.find(L"Transient") == std::wstring::npos)
+            continue;
+
+        Out << L"PICTURE " << Path << L" draws=" << WideObjectName(Drawn) << L"\n";
+    }
+    Out.flush();
+}
+
 static int DumpHudList(const wchar_t* File)
 {
     std::wofstream Out(File, std::ios::trunc);
@@ -2164,6 +2209,7 @@ static int DumpHudList(const wchar_t* File)
         << L" barsFound=" << GBarsFound << L" widthBefore=" << GBarBefore << L" widthAfter=" << GBarAfter << L"\n";
 
     DumpCardMaterials(Out);
+    DumpMaterialPictures(Out);
 
     int Written = 0;
     for (int i = 0; i < TUObjectArray::Num() && Written < 20000; i++)

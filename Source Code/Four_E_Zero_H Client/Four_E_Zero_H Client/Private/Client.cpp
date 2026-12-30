@@ -2478,6 +2478,61 @@ static int DumpHudList(const wchar_t* File)
         Out << Faults << L",";
     Out << L"\n";
 
+
+    // The spread values of the gun in your hands, as they are in memory right now.
+    {
+        const UObject* Pawn = ObjectProperty(LocalController(), "Pawn");
+        const UObject* Gun = ObjectProperty(ObjectProperty(Pawn, "CurrentWeapon"), "WeaponData");
+        const int32 HandleOffset = Gun ? ReflectedOffset(Gun, "WeaponStatHandle") : -1;
+        auto Struct = FindStruct("FortRangedWeaponStats");
+        uint8* Row = nullptr;
+        FGunStatsLink Handle{};
+        if (HandleOffset >= 0)
+            Handle = *(const FGunStatsLink*)((const uint8*)Gun + HandleOffset);
+        if (Handle.DataTable)
+        {
+            auto& Rows = *(TMap<FName, uint8*>*)(__int64(Handle.DataTable) + 0x30);
+            Rows.Search([&](FName& Key, uint8* Value)
+            {
+                if (Key.ComparisonIndex != Handle.RowName.ComparisonIndex || Key.Number != Handle.RowName.Number)
+                    return false;
+                Row = Value;
+                return true;
+            });
+        }
+
+        // What the game has actually worked out for the gun.
+        if (const UObject* Weapon = ObjectProperty(Pawn, "CurrentWeapon"))
+        {
+            Out << L"LIVE";
+            for (const char* Name : { "CurrentReticleSpread", "CurrentReticleSpreadMultiplier",
+                    "CurrentStandingStillSpreadMultiplier" })
+            {
+                const int32 Offset = ReflectedOffset(Weapon, Name);
+                if (Offset >= 0)
+                    Out << L" " << Name << L"=" << GetFromOffset<float>(Weapon, (uint32)Offset);
+            }
+            Out << L"\n";
+        }
+
+        Out << L"HELD";
+        if (!Row || !Struct)
+            Out << L" no gun stats found";
+        else
+        {
+            Out << L" " << WideObjectName(Gun);
+            for (const char* Name : { "Spread", "SpreadDownsights", "StandingStillSpreadMultiplier",
+                    "AthenaCrouchingSpreadMultiplier", "AthenaSprintingSpreadMultiplier",
+                    "AthenaJumpingFallingSpreadMultiplier" })
+            {
+                const uint32 Offset = Struct->GetOffset(Name);
+                if (Offset != (uint32)-1 && Offset <= 0x1000)
+                    Out << L" " << Name << L"=" << *(const float*)(Row + Offset);
+            }
+        }
+        Out << L"\n";
+    }
+
     for (int i = 0; i < TUObjectArray::Num(); i++)
     {
         auto Object = (const UObject*)TUObjectArray::GetObjectByIndex(i);

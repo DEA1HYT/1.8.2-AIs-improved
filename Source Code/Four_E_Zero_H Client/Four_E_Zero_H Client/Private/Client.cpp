@@ -1779,7 +1779,7 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
     }
 
     // Spread is the hip-fire value and SpreadDownsights multiplies it while aiming. So Spread is widened,
-    // and SpreadDownsights is shrunk by the same amount, which leaves aiming at the game's normal accuracy.
+    // and SpreadDownsights cancels only the hip-fire halving, so aiming keeps the other penalties and no more.
     float* Value = (float*)(Row + SpreadOffset);
     if (*Value <= 0.f)
         return;   // zeroed by "100% sniper accuracy": leave it, and keep what we remember about it
@@ -1815,7 +1815,7 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
         {
             auto AimDone = Values.find(Aim);
             const float AimNormal = (AimDone != Values.end() && AimDone->second.second == *Aim) ? AimDone->second.first : *Aim;
-            Write(Aim, AimNormal, AimNormal / Wider);
+            Write(Aim, AimNormal, AimNormal * kHipAccuracyKept);
         }
     }
 }
@@ -1874,7 +1874,7 @@ static void ApplyWeaponSpread()
     if (Changed || (LastState != (int)GWideSpread && !Values.empty()))
     {
         LastState = (int)GWideSpread;
-        TellServer(std::wstring(L"hip-fire accuracy halved, aiming normal, extra 65% on non-snipers ") + (GWideSpread ? L"on" : L"off") + L" (" +
+        TellServer(std::wstring(L"hip-fire accuracy halved, aiming unaffected by that, extra 65% on non-snipers ") + (GWideSpread ? L"on" : L"off") + L" (" +
             std::to_wstring(Changed) + L" values changed).");
     }
 }

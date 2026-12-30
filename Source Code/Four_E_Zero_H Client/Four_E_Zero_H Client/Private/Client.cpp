@@ -1715,67 +1715,121 @@ static std::map<float*, float> GSpreadValues;   // every gun's spread values, wi
 static bool GWideSpread = true;                 // the server's setting
 static bool GPerfectAim = false;                // spread is zeroed for a steady aim right now
 
-// The same way as the sniper button: write the gun tables, and put the old numbers back when switched off.
+// What happened, shown on the first line of the F3 HUD list.
+static int GSpreadGuns = 0, GSpreadWritten = 0, GSpreadBad = 0;
+static int GStepFaults[16] = {};
+
+// A gun's link to its row in a stats table.
+struct FGunStatsLink
+{
+    const UObject* DataTable;
+    FName RowName;
+};
+
+// Widens one gun's spread, in the stats row that the gun itself points to.
+static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset, uint32 AimOffset,
+                     std::map<float*, std::pair<float, float>>& Values, int& Changed)
+{
+    const auto& Handle = *(const FGunStatsLink*)((const uint8*)Gun + HandleOffset);
+    if (!Handle.DataTable)
+        return;
+
+    uint8* Row = nullptr;
+    auto& Rows = *(TMap<FName, uint8*>*)(__int64(Handle.DataTable) + 0x30);
+    Rows.Search([&](FName& Key, uint8* Value)
+    {
+        if (Key.ComparisonIndex != Handle.RowName.ComparisonIndex || Key.Number != Handle.RowName.Number)
+            return false;
+        Row = Value;
+        return true;
+    });
+    if (!Row)
+        return;
+
+    GSpreadGuns++;
+    for (uint32 Offset : { SpreadOffset, AimOffset })
+        if (Offset != (uint32)-1 && Offset <= 0x1000)
+            GSpreadValues.emplace((float*)(Row + Offset), 0.f);
+
+    const auto RowName = Handle.RowName.ToString();
+
+    // The submachine gun fires 10 shots a second instead of 15. Only a rate of 15 is changed.
+    static auto Stats = FindStruct("FortRangedWeaponStats");
+    static const uint32 RateOffset = Stats ? Stats->GetOffset("FiringRate") : (uint32)-1;
+    if (RateOffset != (uint32)-1 && RateOffset <= 0x1000 && std::string(RowName.c_str()).find("AutoHeavy") != std::string::npos)
+    {
+        float& Rate = *(float*)(Row + RateOffset);
+        if (Rate > 14.5f && Rate < 15.5f)
+            Rate = 10.f;
+    }
+
+    if (std::string(RowName.c_str()).find("Sniper") != std::string::npos)
+        return;
+
+    // Only Spread is widened: SpreadDownsights multiplies it, so aiming is widened by the same amount.
+    float* Value = (float*)(Row + SpreadOffset);
+    auto Done = Values.find(Value);
+    const float Normal = (Done != Values.end() && Done->second.second == *Value) ? Done->second.first : *Value;
+    const float Target = GWideSpread ? Normal / kAccuracyKept : Normal;
+
+    if (*Value != Target)
+    {
+        *Value = Target;
+        Changed++;
+        GSpreadWritten++;
+    }
+    Values[Value] = { Normal, Target };
+}
+
+// One broken weapon must not stop all the others.
+static void WidenGunGuarded(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset, uint32 AimOffset,
+                            std::map<float*, std::pair<float, float>>& Values, int& Changed)
+{
+    __try
+    {
+        WidenGun(Gun, HandleOffset, SpreadOffset, AimOffset, Values, Changed);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        GSpreadBad++;
+    }
+}
+
 static void ApplyWeaponSpread()
 {
     static std::map<float*, std::pair<float, float>> Values;   // value -> { normal, what we wrote }
-    static std::map<const void*, bool> TableClass;
+    static std::map<const UClass*, int32> HandleOffsets;       // class -> where its stats link is, -1 if not a gun
     static int LastState = -1;
 
     if (GPerfectAim)
         return;   // the values are zeroed just now, try again shortly
 
     static auto Struct = FindStruct("FortRangedWeaponStats");
-    if (!Struct)
+    static auto RangedClass = FindClass("FortWeaponRangedItemDefinition");
+    if (!Struct || !RangedClass)
         return;
 
-    const uint32 Offsets[2] = { Struct->GetOffset("Spread"), Struct->GetOffset("SpreadDownsights") };
+    const uint32 SpreadOffset = Struct->GetOffset("Spread");
+    const uint32 AimOffset = Struct->GetOffset("SpreadDownsights");
+    if (SpreadOffset == (uint32)-1 || SpreadOffset > 0x1000)
+        return;
+
     int Changed = 0;
+    GSpreadGuns = 0;
 
     for (int i = 0; i < TUObjectArray::Num(); i++)
     {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
+        auto Object = (const UObject*)TUObjectArray::GetObjectByIndex(i);
         if (!Object || !Object->Class)
             continue;
 
-        auto Known = TableClass.find(Object->Class);
-        if (Known == TableClass.end())
-        {
-            const std::wstring Class = WideObjectName((const UObject*)Object->Class);
-            Known = TableClass.emplace(Object->Class, Class == L"DataTable" || Class == L"CompositeDataTable").first;
-        }
+        auto Known = HandleOffsets.find(Object->Class);
+        if (Known == HandleOffsets.end())
+            Known = HandleOffsets.emplace(Object->Class,
+                Object->IsA(RangedClass) ? ReflectedOffset(Object, "WeaponStatHandle") : -1).first;
 
-        if (!Known->second || WideObjectName(Object).find(L"RangedWeapons") == std::wstring::npos)
-            continue;
-
-        auto& Rows = *(TMap<FName, uint8*>*)(__int64(Object) + 0x30);
-        Rows.Search([&](FName& Key, uint8* Row)
-        {
-            const auto Name = Key.ToString();
-            if (!Row)
-                return false;
-
-            for (uint32 Offset : Offsets)
-                if (Offset != (uint32)-1 && Offset <= 0x1000)
-                    GSpreadValues.emplace((float*)(Row + Offset), 0.f);
-
-            // Only Spread is widened: SpreadDownsights multiplies it, so aiming is widened by the same amount.
-            if (Offsets[0] != (uint32)-1 && Offsets[0] <= 0x1000 && std::string(Name.c_str()).find("Sniper") == std::string::npos)
-            {
-                float* Value = (float*)(Row + Offsets[0]);
-                auto Done = Values.find(Value);
-                const float Normal = (Done != Values.end() && Done->second.second == *Value) ? Done->second.first : *Value;
-                const float Target = GWideSpread ? Normal / kAccuracyKept : Normal;
-
-                if (*Value != Target)
-                {
-                    *Value = Target;
-                    Changed++;
-                }
-                Values[Value] = { Normal, Target };
-            }
-            return false;   // keep going through every row
-        });
+        if (Known->second >= 0 && !Object->IsDefaultObject())
+            WidenGunGuarded(Object, Known->second, SpreadOffset, AimOffset, Values, Changed);
     }
 
     if (Changed || (LastState != (int)GWideSpread && !Values.empty()))
@@ -1940,6 +1994,16 @@ static void WeaponSpreadTick(ULONGLONG Now)
     LastApply = Now;
 
     ApplyWeaponSpread();
+}
+
+static void ScarFireRateTick(ULONGLONG Now)
+{
+    static ULONGLONG LastApply = 0;
+
+    if (Now - LastApply < 3000 || !LocalController() || !TakeScanTurn(Now))
+        return;
+    LastApply = Now;
+
     SlowScarFireRate();
 }
 
@@ -2308,6 +2372,11 @@ static int DumpHudList(const wchar_t* File)
     Out << L"STATUS build=hud3 hook=" << (ProcessEventOG != nullptr) << L" gameThread=" << GGameThreadId.load()
         << L" ticks=" << GTickCount << L" faults=" << GTickFaults << L" faultStage=" << GFaultStage
         << L" barsFound=" << GBarsFound << L" widthBefore=" << GBarBefore << L" widthAfter=" << GBarAfter << L"\n";
+    Out << L"SPREAD on=" << GWideSpread << L" guns=" << GSpreadGuns << L" written=" << GSpreadWritten << L" bad=" << GSpreadBad
+        << L" stepFaults=";
+    for (int Faults : GStepFaults)
+        Out << Faults << L",";
+    Out << L"\n";
 
     DumpCardMaterials(Out);
     DumpMaterialPictures(Out);
@@ -2848,7 +2917,7 @@ static bool StepFaulted(void (*Step)(ULONGLONG), ULONGLONG Now)
 
 static void RunStep(int Index, const wchar_t* Name, void (*Step)(ULONGLONG), ULONGLONG Now)
 {
-    static int Faults[16] = {};
+    auto& Faults = GStepFaults;
     if (Faults[Index] >= 3 || !StepFaulted(Step, Now))
         return;
 
@@ -2984,6 +3053,7 @@ static void GameThreadTick()
         RunStep(9, L"RarityColorsTick", RarityColorsTick, Now);
         RunStep(10, L"AimAccuracyTick", AimAccuracyTick, Now);
         RunStep(11, L"PotatoTick", PotatoTick, Now);
+        RunStep(12, L"ScarFireRateTick", ScarFireRateTick, Now);
         GTickStage = 6;
     }
 

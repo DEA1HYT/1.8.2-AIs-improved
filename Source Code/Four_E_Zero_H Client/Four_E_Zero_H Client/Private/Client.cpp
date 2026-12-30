@@ -2198,6 +2198,79 @@ static void DumpMaterialPictures(std::wofstream& Out)
     Out.flush();
 }
 
+// Finds whatever holds an item card's background material: the widget that needs the sideways gradient.
+static void DumpCardUsers(std::wofstream& Out)
+{
+    static auto Brush = FindStruct("SlateBrush");
+    const uint32 Resource = Brush ? Brush->GetOffset("ResourceObject") : (uint32)-1;
+
+    std::map<const UObject*, std::wstring> Cards;
+    std::map<const UObject*, std::vector<const UObject*>> References;   // class -> its object properties
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        const std::wstring Name = WideObjectName((const UObject*)Object);
+        if (Name.rfind(L"ItemCardBackgroundMID", 0) == 0)
+            Cards[(const UObject*)Object] = Name;
+        else if (Object->Outer && WideObjectName((const UObject*)Object->Class) == L"ObjectProperty")
+            References[(const UObject*)Object->Outer].push_back((const UObject*)Object);
+    }
+
+    Out << L"CARDS " << Cards.size() << L"\n";
+
+    auto PathOf = [](const UObject* Object)
+    {
+        std::wstring Path = WideObjectName(Object);
+        for (auto Outer = (const UObject*)Object->Outer; Outer; Outer = (const UObject*)Outer->Outer)
+            Path = WideObjectName(Outer) + L"." + Path;
+        return Path;
+    };
+
+    int Written = 0;
+    auto Report = [&](const UObject* Holder, const std::wstring& Through, const UObject* Value)
+    {
+        auto Found = Cards.find(Value);
+        if (Found == Cards.end())
+            return;
+
+        Out << L"CARD " << WideObjectName((const UObject*)Holder->Class) << L"  " << PathOf(Holder) << L"  through=" << Through
+            << L"  material=" << Found->second << L"\n";
+        Written++;
+    };
+
+    for (int i = 0; i < TUObjectArray::Num() && Written < 300 && !Cards.empty(); i++)
+    {
+        auto Object = (const UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        for (const UStruct* Struct = Object->Class; Struct; Struct = Struct->GetSuper())
+        {
+            auto Found = References.find((const UObject*)Struct);
+            if (Found == References.end())
+                continue;
+
+            for (auto Property : Found->second)
+                Report(Object, WideObjectName(Property),
+                    GetFromOffset<UObject*>(Object, GetFromOffset<uint32>(Property, Offsets::Offset_Internal)));
+        }
+
+        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        const bool bBorder = Class.find(L"Border") != std::wstring::npos;
+        if (Resource == (uint32)-1 || (!bBorder && Class.find(L"Image") == std::wstring::npos))
+            continue;
+
+        const int32 Offset = ReflectedOffset(Object, bBorder ? "Background" : "Brush");
+        if (Offset >= 0)
+            Report(Object, L"brush", GetFromOffset<UObject*>(Object, (uint32)Offset + Resource));
+    }
+    Out.flush();
+}
+
 static int DumpHudList(const wchar_t* File)
 {
     std::wofstream Out(File, std::ios::trunc);
@@ -2210,6 +2283,7 @@ static int DumpHudList(const wchar_t* File)
 
     DumpCardMaterials(Out);
     DumpMaterialPictures(Out);
+    DumpCardUsers(Out);
 
     int Written = 0;
     for (int i = 0; i < TUObjectArray::Num() && Written < 20000; i++)
@@ -2526,9 +2600,35 @@ static void SetBurbankFont(UObject* TextBlock)
             TextBlock->ProcessEvent((UFunction*)SetShadow, Clear);
         }
 
+    // Moves the block up towards the ID, by the amount picked in the F3 menu.
+    if (auto Move = TextBlock->GetFunction("SetRenderTranslation"))
+    {
+        float By[2] = { 0.f, -GameOptions::NameLifts[GameOptions::NameUp] };
+        TextBlock->ProcessEvent((UFunction*)Move, By);
+    }
+
     // Called every tick, so leave it alone while it is still right.
     memcpy(Params, (uint8*)TextBlock + Offset, Size);
-    if (*(UObject**)(Params + FontObject) == Burbank && *(int32*)(Params + OutlineSettings + OutlineSize) == 0)
+
+    // The size to scale from is whatever the HUD last set, never our own bigger one.
+    static const UObject* SizedBlock = nullptr;
+    static int32 BaseSize = 0, SetSize = 0;
+    const uint32 SizeOffset = Info->GetOffset("Size");
+    bool bSizeRight = true;
+    if (SizeOffset != (uint32)-1)
+    {
+        int32& FontSize = *(int32*)(Params + SizeOffset);
+        if (TextBlock != SizedBlock || FontSize != SetSize)
+        {
+            SizedBlock = TextBlock;
+            BaseSize = FontSize;
+        }
+        const int32 Wanted = (int32)(BaseSize * GameOptions::NameScales[GameOptions::NameSize] + 0.5f);
+        bSizeRight = FontSize == Wanted;
+        FontSize = SetSize = Wanted;
+    }
+
+    if (bSizeRight && *(UObject**)(Params + FontObject) == Burbank && *(int32*)(Params + OutlineSettings + OutlineSize) == 0)
         return;
 
     *(UObject**)(Params + FontObject) = Burbank;

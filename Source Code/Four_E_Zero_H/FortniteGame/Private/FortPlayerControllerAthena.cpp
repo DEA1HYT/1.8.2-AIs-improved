@@ -1808,6 +1808,7 @@ void AFortPlayerControllerAthena::ServerCheat(UObject* Context, FFrame& Stack)
     _help:
         PlayerController->ClientMessage(FString(LR"(Command List:
     cheat startaircraft - Starts the battle bus
+    cheat spawnbot - Spawns a bot in front of you
     cheat skipsafezone - Skips to the next safe zone
     cheat startshrinksafezone - Starts shrinking the safe zone
     cheat enable zone management - Unlocks pausing and resuming the zone
@@ -2323,7 +2324,22 @@ void AFortPlayerControllerAthena::ServerCheat(UObject* Context, FFrame& Stack)
         }
         else if (command == "spawnbot" || command == "spawnbots")
         {
-            PlayerController->ClientMessage(FString(L"This command is disabled."), FName(), 1.f);
+            auto Pawn = PlayerController->Pawn;
+            if (!Pawn || PlayerController->IsInAircraft())
+            {
+                PlayerController->ClientMessage(FString(L"You need to be on the ground or in the air to spawn a bot."), FName(), 1.f);
+                return;
+            }
+
+            FVector Forward = Pawn->GetActorForwardVector();
+            Forward.Z = 0.0f;
+            Forward.Normalize();
+
+            FVector Spot = Pawn->K2_GetActorLocation() + Forward * 500.f;
+            Spot.Z += 100.f;   // a little up, so that it does not start inside the ground
+
+            const bool bSpawned = BotAI::SpawnBots(Spot, 1, 0.f, L"", &Spot) == 1;
+            PlayerController->ClientMessage(FString(bSpawned ? L"Spawned a bot!" : L"Could not spawn a bot there."), FName(), 1.f);
         }
         else if (command == "startevent")
         {

@@ -2378,72 +2378,75 @@ static int DumpHudList(const wchar_t* File)
         Out << Faults << L",";
     Out << L"\n";
 
-    DumpCardMaterials(Out);
-    DumpMaterialPictures(Out);
-    DumpCardUsers(Out);
+    // Every UI element of this game that is not hidden, itself or through something it sits in.
+    static auto WidgetClass = FindClass("Widget");
+    if (!WidgetClass)
+        return -1;
+
+    auto ObjectAt = [](const UObject* Object, const char* Property) -> const UObject*
+    {
+        const int32 Offset = ReflectedOffset(Object, Property);
+        return Offset >= 0 ? GetFromOffset<UObject*>(Object, (uint32)Offset) : nullptr;
+    };
 
     int Written = 0;
     for (int i = 0; i < TUObjectArray::Num() && Written < 20000; i++)
     {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
-        if (!Object || !Object->Class)
+        auto Object = (const UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || !Object->IsA(WidgetClass) || Object->IsDefaultObject())
             continue;
 
         std::wstring Path = WideObjectName(Object);
-        for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
-            Path = WideObjectName((const UObject*)Outer) + L"." + Path;
-
-        std::wstring Lower = Path;
-        for (auto& Ch : Lower)
-            Ch = (wchar_t)towlower(Ch);
-        if (Lower.find(L"health") == std::wstring::npos && Lower.find(L"shield") == std::wstring::npos &&
-            Lower.find(L"teammember") == std::wstring::npos && Lower.find(L"itemcard") == std::wstring::npos &&
-            Lower.find(L"quickbarslot") == std::wstring::npos && Lower.find(L"gradient") == std::wstring::npos)
-            continue;
-
-        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
-        bool bWidget = false;
-        for (const wchar_t* Part : { L"Box", L"Image", L"Bar", L"Widget", L"Panel", L"Slot", L"Overlay", L"_C" })
-            bWidget |= Class.find(Part) != std::wstring::npos;
-        if (!bWidget)
-            continue;
-
-        Out << Class << L"  " << Path << L"\n";
-
-        // For the rarity backgrounds: which material or texture each picture on an item slot draws.
-        if (Class == L"Image" || Class == L"CommonImage")
+        bool bLive = false;
+        for (auto Outer = (const UObject*)Object->Outer; Outer; Outer = (const UObject*)Outer->Outer)
         {
-            static auto Brush = FindStruct("SlateBrush");
-            const int32 BrushOffset = ReflectedOffset((const UObject*)Object, "Brush");
-            const uint32 Resource = Brush ? Brush->GetOffset("ResourceObject") : (uint32)-1;
+            const std::wstring& OuterName = WideObjectName(Outer);
+            bLive |= OuterName.find(L"FortGameInstance") != std::wstring::npos;
+            Path = OuterName + L"." + Path;
+        }
+        if (!bLive)
+            continue;
 
-            if (BrushOffset >= 0 && Resource != (uint32)-1)
+        bool bHidden = false;
+        const UObject* Current = Object;
+        for (int Depth = 0; Current && Depth < 64 && !bHidden; Depth++)
+        {
+            const int32 Visibility = ReflectedOffset(Current, "Visibility");
+            if (Visibility >= 0)
             {
-                const UObject* Drawn = GetFromOffset<UObject*>((const UObject*)Object, (uint32)BrushOffset + Resource);
-                if (Drawn && Drawn->Class)
-                    Out << L"    draws=" << WideObjectName((const UObject*)Drawn->Class) << L" " << WideObjectName(Drawn) << L"\n";
+                const uint8 State = GetFromOffset<uint8>(Current, (uint32)Visibility);
+                bHidden = State == 1 || State == 2;   // collapsed or hidden
+            }
+
+            // Up to the panel holding it, or from the top of a widget to the widget itself.
+            const UObject* Slot = ObjectAt(Current, "Slot");
+            const UObject* Tree = (const UObject*)Current->Outer;
+            if (Slot)
+                Current = ObjectAt(Slot, "Parent");
+            else if (Tree && Tree->Class && WideObjectName((const UObject*)Tree->Class) == L"WidgetTree")
+                Current = (const UObject*)Tree->Outer;
+            else
+                Current = nullptr;
+        }
+        if (bHidden)
+            continue;
+
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
+        Out << Class << L"  " << Path;
+
+        if (Class.find(L"TextBlock") != std::wstring::npos)
+        {
+            const int32 Text = ReflectedOffset(Object, "Text");
+            if (Text >= 0)
+            {
+                // One line each, plain letters only: the file cannot hold the others.
+                std::wstring Shown = TextToWide(GetFromOffset<FText>((UObject*)Object, (uint32)Text));
+                for (auto& Ch : Shown)
+                    Ch = Ch == L'\n' ? L'/' : (Ch < 32 || Ch > 126) ? L'?' : Ch;
+                Out << L"  text=\"" << Shown << L"\"";
             }
         }
-
-        if (Lower.find(L"hitpointbar") != std::wstring::npos)
-        {
-            const UObject* Widget = (const UObject*)Object;
-            for (auto Property : FloatsOf(Widget->Class))
-                Out << L"    " << WideObjectName(Property) << L"="
-                    << GetFromOffset<float>(Widget, GetFromOffset<uint32>(Property, Offsets::Offset_Internal)) << L"\n";
-
-            if (const float Width = ImageWidth(Widget))
-                Out << L"    pictureWidth=" << Width << L"\n";
-
-            const int32 Move = ReflectedOffset(Widget, "RenderTransform");
-            if (Move >= 0)
-                Out << L"    moved=" << GetFromOffset<float>(Widget, (uint32)Move) << L"," << GetFromOffset<float>(Widget, (uint32)Move + 4) << L"\n";
-
-            const int32 Layout = ReflectedOffset(Widget, "LayoutData");   // canvas slots
-            if (Layout >= 0)
-                Out << L"    offsets=" << GetFromOffset<float>(Widget, (uint32)Layout) << L"," << GetFromOffset<float>(Widget, (uint32)Layout + 4)
-                    << L"," << GetFromOffset<float>(Widget, (uint32)Layout + 8) << L"," << GetFromOffset<float>(Widget, (uint32)Layout + 12) << L"\n";
-        }
+        Out << L"\n";
 
         Written++;
         Out.flush();
@@ -2700,7 +2703,7 @@ static void SetBurbankFont(UObject* TextBlock)
     // Moves the block up towards the ID, by the amount picked in the F3 menu.
     if (auto Move = TextBlock->GetFunction("SetRenderTranslation"))
     {
-        float By[2] = { 0.f, -GameOptions::NameLifts[GameOptions::NameUp] };
+        float By[2] = { -36.f, -20.f - GameOptions::NameLifts[GameOptions::NameUp] };   // into the top-left corner
         TextBlock->ProcessEvent((UFunction*)Move, By);
     }
 
@@ -2918,13 +2921,19 @@ static bool StepFaulted(void (*Step)(ULONGLONG), ULONGLONG Now)
 static void RunStep(int Index, const wchar_t* Name, void (*Step)(ULONGLONG), ULONGLONG Now)
 {
     auto& Faults = GStepFaults;
-    if (Faults[Index] >= 3 || !StepFaulted(Step, Now))
+
+    // A step that keeps crashing rests for 30 seconds and is then tried again, so that a few crashes
+    // (while a map is loading, say) do not switch an option off until the game is restarted.
+    static ULONGLONG RestUntil[16] = {};
+    if (Now < RestUntil[Index] || !StepFaulted(Step, Now))
         return;
+    if (Faults[Index] >= 2)
+        RestUntil[Index] = Now + 30000;
 
     GTickFaults++;
     GFaultStage = 100 + Index;
     if (++Faults[Index] == 1 || Faults[Index] == 3)
-        TellServer(std::wstring(L"client step crashed: ") + Name + (Faults[Index] == 3 ? L" (now switched off)" : L""));
+        TellServer(std::wstring(L"client step crashed: ") + Name + (Faults[Index] == 3 ? L" (now only retried every 30 seconds)" : L""));
 }
 
 // ---- potato graphics ----

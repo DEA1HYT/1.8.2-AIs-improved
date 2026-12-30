@@ -9483,6 +9483,10 @@ namespace BotAI
 
         Numbers.ReloadTime = ReadFloat(9);
         Numbers.FireRate = ReadFloat(10);
+        // Bots' submachine guns fire 10 shots a second too, the same as players'.
+        if (Numbers.FireRate > 14.5f && Numbers.FireRate < 15.5f &&
+            BotObjectName((const UObject*)Def).find("AutoHeavy") != std::string::npos)
+            Numbers.FireRate = 10.f;
         Numbers.bOneRoundAtATime = OneAtATimeOffset >= 0 && (Stats[OneAtATimeOffset] & (OneAtATimeMask ? OneAtATimeMask : (uint8)0xFF)) != 0;
         Numbers.bValid = Numbers.Dmg[0] >= 1.f && Numbers.Dmg[0] < 1000.f;
 

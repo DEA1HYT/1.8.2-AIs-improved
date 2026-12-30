@@ -2790,7 +2790,8 @@ namespace BotAI
         return true;
     }
 
-    int SpawnBots(const FVector& Origin, int Count, float ScatterRadius, const std::wstring& SpawnerDataAssetPath)
+    int SpawnBots(const FVector& Origin, int Count, float ScatterRadius, const std::wstring& SpawnerDataAssetPath,
+        const FVector* ExactSpot)
     {
         (void)SpawnerDataAssetPath;
         if (Count > 100)
@@ -2842,7 +2843,9 @@ namespace BotAI
         for (int i = 0; i < Count; i++)
         {
             FVector SpawnLoc = Origin;
-            if (PlayerStartsLocal.Num() > 0)
+            if (ExactSpot)
+                SpawnLoc = *ExactSpot;
+            else if (PlayerStartsLocal.Num() > 0)
             {
                 auto Start = PlayerStartsLocal[rand() % PlayerStartsLocal.Num()];
                 if (Start)
@@ -2941,6 +2944,15 @@ namespace BotAI
                 Pawn->bAlwaysRelevant = true;
 
             LoadoutGiven.insert((void*)PlayerState);
+
+            // Placed by hand after the bus left: count it as landed, or it just stands there.
+            // Before that it rides the bus with the others.
+            if (ExactSpot && bBusDeparted)
+            {
+                MovedToIsland.insert((void*)Pawn);
+                LandedBots.insert((void*)PC);
+            }
+
             spawned++;
         }
 

@@ -11,6 +11,7 @@
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
+#include "../Public/MapPicture.h"
 #include <fstream>
 #include <cmath>
 #include <algorithm>
@@ -1719,6 +1720,7 @@ static bool GPerfectAim = false;                // spread is zeroed for a steady
 // What happened, shown on the first line of the F3 HUD list.
 static int GSpreadGuns = 0, GSpreadWritten = 0, GSpreadBad = 0;
 static int GStepFaults[16] = {};
+static int GMapFunction = 0, GMapLoaded = 0, GMapMaterials = 0;   // for the F3 list
 
 // A gun's link to its row in a stats table.
 struct FGunStatsLink
@@ -2373,6 +2375,7 @@ static int DumpHudList(const wchar_t* File)
     Out << L"STATUS build=hud3 hook=" << (ProcessEventOG != nullptr) << L" gameThread=" << GGameThreadId.load()
         << L" ticks=" << GTickCount << L" faults=" << GTickFaults << L" faultStage=" << GFaultStage
         << L" barsFound=" << GBarsFound << L" widthBefore=" << GBarBefore << L" widthAfter=" << GBarAfter << L"\n";
+    Out << L"MAP loadFunction=" << GMapFunction << L" loaded=" << GMapLoaded << L" materials=" << GMapMaterials << L"\n";
     Out << L"SPREAD on=" << GWideSpread << L" guns=" << GSpreadGuns << L" written=" << GSpreadWritten << L" bad=" << GSpreadBad
         << L" stepFaults=";
     for (int Faults : GStepFaults)
@@ -3064,6 +3067,95 @@ static void PotatoTick(ULONGLONG)
     ApplyPotato((UObject*)World, Level);
 }
 
+// ---- your own map picture ----
+// The picture built into the DLL (MapPicture.h) is loaded into the game and put where the map material
+// takes its picture from, so the game's own files are left alone.
+static bool SaveMapPicture(const std::wstring& Path)
+{
+    const HANDLE File = CreateFileW(Path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (File == INVALID_HANDLE_VALUE)
+        return false;
+
+    DWORD Written = 0;
+    const bool bOk = WriteFile(File, kMapPicture, (DWORD)sizeof(kMapPicture), &Written, nullptr) && Written == sizeof(kMapPicture);
+    CloseHandle(File);
+    return bOk;
+}
+
+static void MapTextureTick(ULONGLONG Now)
+{
+    static ULONGLONG LastRun = 0;
+    static UObject* Picture = nullptr;
+    static bool bSaid = false;
+
+    if (Now - LastRun < 2000 || !LocalController() || !TakeScanTurn(Now))
+        return;
+    LastRun = Now;
+
+    if (!Picture)
+    {
+        // The game can only load a picture from a file, so the built-in one is written out first.
+        wchar_t Folder[MAX_PATH] = L".";
+        GetEnvironmentVariableW(L"LOCALAPPDATA", Folder, MAX_PATH);
+        static const std::wstring Path = std::wstring(Folder) + L"\\FourEZeroH_map.jpg";
+        static const bool bSaved = SaveMapPicture(Path);
+
+        static auto Import = (UFunction*)TUObjectArray::FindObject("ImportFileAsTexture2D");
+        GMapFunction = Import != nullptr;
+        auto Library = Import && bSaved ? ((UClass*)Import->Outer)->GetDefaultObj() : nullptr;
+
+        if (Library)
+        {
+            struct
+            {
+                const void* WorldContext;
+                FString Filename;
+                UObject* Result;
+            } Params{ UWorld::GetWorld(), FString(Path.c_str()), nullptr };
+
+            Library->ProcessEvent(Import, &Params);
+            Picture = Params.Result;
+        }
+
+        if (!Picture)
+        {
+            if (!bSaid)
+                TellServer(Import ? L"map picture: the file could not be loaded." : L"map picture: this build cannot load pictures from files.");
+            bSaid = true;
+            return;
+        }
+
+        // Kept for the whole game, or it is thrown away between matches.
+        TUObjectArray::GetItemByIndex(Picture->Index)->Flags |= 0x40000000;
+        GMapLoaded = 1;
+    }
+
+    struct
+    {
+        FName Name;
+        UObject* Value;
+    } Set{ FName(L"MapTexture"), Picture };
+
+    GMapMaterials = 0;
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"MaterialInstanceDynamic")
+            continue;
+
+        const int32 ParentOffset = ReflectedOffset((const UObject*)Object, "Parent");
+        const UObject* Parent = ParentOffset >= 0 ? GetFromOffset<UObject*>(Object, (uint32)ParentOffset) : nullptr;
+        if (!Parent || WideObjectName(Parent).find(L"MiniMapBackground") == std::wstring::npos)
+            continue;
+
+        if (auto Function = Object->GetFunction("SetTextureParameterValue"))
+        {
+            Object->ProcessEvent((UFunction*)Function, &Set);
+            GMapMaterials++;
+        }
+    }
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -3117,6 +3209,7 @@ static void GameThreadTick()
         RunStep(10, L"AimAccuracyTick", AimAccuracyTick, Now);
         RunStep(11, L"PotatoTick", PotatoTick, Now);
         RunStep(12, L"ScarFireRateTick", ScarFireRateTick, Now);
+        RunStep(13, L"MapTextureTick", MapTextureTick, Now);
         GTickStage = 6;
     }
 

@@ -9,6 +9,7 @@
 #include <vector>
 #include <cwctype>
 #include <map>
+#include <unordered_map>
 #include <fstream>
 #include <cmath>
 #include <algorithm>
@@ -45,8 +46,9 @@ static AFortPlayerControllerAthena* GPendingEdit = nullptr;
 static ULONGLONG GPendingEditAt = 0;
 
 static int32 ReflectedOffset(const UObject* Object, const char* Name);
-static std::wstring WideObjectName(const UObject* Object);
+static const std::wstring& WideObjectName(const UObject* Object);
 static float ImageWidth(const UObject* Widget);
+static bool TakeScanTurn(ULONGLONG Now);
 static std::vector<const UObject*> FloatsOf(const UClass* Class);
 
 static bool IsEditing(AFortPlayerControllerAthena* Controller)
@@ -481,8 +483,12 @@ static UClass* MaterialFor(AFortPlayerControllerAthena* Controller, UClass* Clas
     std::wstring Other = Name;
     Other.replace(Other.find(MaterialTags[Current]), 4, MaterialTags[Wanted]);
     const std::string Narrow(Other.begin(), Other.end());
-    auto Found = FindClass(Narrow.c_str());
-    return Found ? (UClass*)Found : Class;
+    // Turbo building asks for this on every piece, so search for each class only once.
+    static std::map<std::string, UClass*> Classes;
+    UClass*& Found = Classes[Narrow];
+    if (!Found)
+        Found = (UClass*)FindClass(Narrow.c_str());
+    return Found ? Found : Class;
 }
 
 static void SendPlacement(AFortPlayerControllerAthena* Controller, UClass* Class, const float (&Loc)[3], const float (&Rot)[3], bool bMirrored)
@@ -929,13 +935,35 @@ static int ReadBoolByName(const UObject* Object, const char* Name)
     return (GetFromOffset<uint8>(Object, Offset) & (Mask ? Mask : (uint8)0xFF)) ? 1 : 0;
 }
 
-static std::wstring WideObjectName(const UObject* Object)
+// Several features look through every object in the game by name. Turning a name into text is slow and
+// allocates, and doing it for every object every couple of seconds froze the game, so each name is only
+// turned into text once and remembered. One cache per thread, because the F3 window thread uses this too.
+static const std::wstring& WideObjectName(const UObject* Object)
 {
+    static const std::wstring None = L"NONE";
     if (!Object)
-        return std::wstring(L"NONE");
+        return None;
 
-    const auto Narrow = Object->Name.ToString();
-    return std::wstring(Narrow.begin(), Narrow.end());
+    thread_local std::unordered_map<uint64, std::wstring> Names;
+    const uint64 Key = ((uint64)(uint32)Object->Name.ComparisonIndex << 32) | (uint32)Object->Name.Number;
+
+    auto Found = Names.find(Key);
+    if (Found == Names.end())
+    {
+        const auto Narrow = Object->Name.ToString();
+        Found = Names.emplace(Key, std::wstring(Narrow.begin(), Narrow.end())).first;
+    }
+    return Found->second;
+}
+
+// Only one look through every object at a time, so several never land on the same frame.
+static bool TakeScanTurn(ULONGLONG Now)
+{
+    static ULONGLONG Last = 0;
+    if (Now - Last < 150)
+        return false;
+    Last = Now;
+    return true;
 }
 
 static std::wstring GliderMeshOnScreen(const UObject* Pawn, const char* ComponentName, const char* MeshName, bool* bShowing)
@@ -1697,7 +1725,7 @@ static void ApplyWeaponSpread()
     if (GPerfectAim)
         return;   // the values are zeroed just now, try again shortly
 
-    auto Struct = FindStruct("FortRangedWeaponStats");
+    static auto Struct = FindStruct("FortRangedWeaponStats");
     if (!Struct)
         return;
 
@@ -1793,7 +1821,7 @@ static void RenameWeaponsTick(ULONGLONG Now)
     static std::map<const void*, bool> WeaponClass;   // class -> is it a ranged weapon item
 
     // Weapons load as they appear, so keep looking.
-    if (LastScan && Now - LastScan < 3000)
+    if ((LastScan && Now - LastScan < 3000) || !TakeScanTurn(Now))
         return;
     LastScan = Now;
 
@@ -1856,7 +1884,7 @@ static void SlowScarFireRate()
 {
     static std::map<float*, float> Slowed;   // every value we changed, with what we set it to
 
-    auto Struct = FindStruct("FortRangedWeaponStats");
+    static auto Struct = FindStruct("FortRangedWeaponStats");
     if (!Struct)
         return;
 
@@ -1907,7 +1935,7 @@ static void WeaponSpreadTick(ULONGLONG Now)
 {
     static ULONGLONG LastApply = 0;
 
-    if (Now - LastApply < 3000 || !LocalController())
+    if (Now - LastApply < 3000 || !LocalController() || !TakeScanTurn(Now))
         return;
     LastApply = Now;
 
@@ -1925,11 +1953,11 @@ static float LinearFromByte(int Byte)
 static void RarityColorsTick(ULONGLONG Now)
 {
     static ULONGLONG LastScan = 0;
-    if (LastScan && Now - LastScan < 2000)
+    if ((LastScan && Now - LastScan < 2000) || !TakeScanTurn(Now))
         return;
     LastScan = Now;
 
-    auto Struct = FindStruct("FortRarityItemData");
+    static auto Struct = FindStruct("FortRarityItemData");
     if (!Struct)
         return;
 
@@ -2550,7 +2578,7 @@ static void SetBurbankFont(UObject* TextBlock)
     static ULONGLONG LastSearch = 0;
     const ULONGLONG Now = GetTickCount64();
 
-    if (!Burbank && (!LastSearch || Now - LastSearch >= 2000))
+    if (!Burbank && (!LastSearch || Now - LastSearch >= 2000) && TakeScanTurn(Now))
     {
         LastSearch = Now;
         for (int i = 0; i < TUObjectArray::Num(); i++)
@@ -2750,7 +2778,7 @@ static void NamePanelTick(ULONGLONG Now)
     if (Name.empty())
         return;
 
-    if (Now - LastFind >= 2000)
+    if (Now - LastFind >= 2000 && TakeScanTurn(Now))
     {
         LastFind = Now;
         FindNamePanel(Name);
@@ -2830,6 +2858,80 @@ static void RunStep(int Index, const wchar_t* Name, void (*Step)(ULONGLONG), ULO
         TellServer(std::wstring(L"client step crashed: ") + Name + (Faults[Index] == 3 ? L" (now switched off)" : L""));
 }
 
+// ---- potato graphics ----
+// Level 0 leaves the game alone; 15 gives up every bit of looks for frame rate.
+static void ApplyPotato(UObject* World, int Level)
+{
+    const float T = Level / 15.f;
+    auto Set = [&](const wchar_t* Name, float Value)
+    {
+        const std::wstring Command = std::wstring(Name) + L" " + std::to_wstring(Value);
+        UKismetSystemLibrary::ExecuteConsoleCommand((UWorld*)World, FString(Command.c_str()), nullptr);
+    };
+    auto SetInt = [&](const wchar_t* Name, int Value)
+    {
+        const std::wstring Command = std::wstring(Name) + L" " + std::to_wstring(Value);
+        UKismetSystemLibrary::ExecuteConsoleCommand((UWorld*)World, FString(Command.c_str()), nullptr);
+    };
+    // Falls from the normal value (level 0) to the worst one (level 15).
+    auto Slide = [&](float Normal, float Worst) { return Normal + (Worst - Normal) * T; };
+    // Normal below the given level, cheap from it upwards.
+    auto Step = [&](const wchar_t* Name, int From, int Cheap, int Normal) { SetInt(Name, Level >= From ? Cheap : Normal); };
+
+    // Resolution: the biggest gain on a weak graphics card. The HUD stays sharp.
+    Set(L"r.ScreenPercentage", Slide(100.f, 25.f));
+
+    // Textures: the engine cannot run with none, so only the tiniest versions are kept.
+    SetInt(L"r.Streaming.MipBias", Level);
+    SetInt(L"r.MipMapLODBias", Level);
+    SetInt(L"r.Streaming.PoolSize", Level >= 15 ? 1 : (int)Slide(1000.f, 100.f));
+    Step(L"r.Streaming.LimitPoolSizeToVRAM", 1, 1, 0);
+    Step(L"r.MaxAnisotropy", 3, 0, 8);
+
+    // Meshes.
+    Set(L"r.StaticMeshLODDistanceScale", Slide(1.f, 20.f));
+    SetInt(L"r.SkeletalMeshLODBias", Level / 3);
+    SetInt(L"r.ForceLOD", Level >= 15 ? 7 : Level >= 12 ? 2 : -1);   // a mesh with fewer uses its worst
+    Set(L"r.ViewDistanceScale", Slide(1.f, 0.4f));
+    Set(L"foliage.DensityScale", Slide(1.f, 0.f));
+    Set(L"grass.DensityScale", Slide(1.f, 0.f));
+    Set(L"foliage.LODDistanceScale", Slide(1.f, 0.1f));
+
+    // Lighting and effects.
+    Step(L"r.ShadowQuality", 4, 0, 5);
+    Step(L"r.AmbientOcclusionLevels", 3, 0, -1);
+    Step(L"r.SSR.Quality", 2, 0, 3);
+    Step(L"r.BloomQuality", 2, 0, 5);
+    Step(L"r.MotionBlurQuality", 1, 0, 4);
+    Step(L"r.DepthOfFieldQuality", 1, 0, 2);
+    Step(L"r.LensFlareQuality", 1, 0, 2);
+    Step(L"r.LightShaftQuality", 3, 0, 1);
+    Step(L"r.RefractionQuality", 5, 0, 2);
+    Step(L"r.Fog", 8, 0, 1);
+    Step(L"r.VolumetricFog", 2, 0, 1);
+    Step(L"r.PostProcessAAQuality", 8, 0, 4);
+    Step(L"r.Tonemapper.Quality", 6, 0, 5);
+    Step(L"r.DetailMode", 7, 0, 2);
+    Step(L"r.MaterialQualityLevel", 9, 0, 1);
+    Set(L"r.EmitterSpawnRateScale", Slide(1.f, 0.1f));
+}
+
+// Applied when the level is changed, and again in each new map.
+static void PotatoTick(ULONGLONG)
+{
+    static int Applied = 0;
+    static const void* AppliedWorld = nullptr;
+
+    const int Level = GameOptions::Potato;
+    auto World = UWorld::GetWorld();
+    if (!World || !LocalController() || (Level == Applied && (World == AppliedWorld || !Level)))
+        return;
+
+    Applied = Level;
+    AppliedWorld = World;
+    ApplyPotato((UObject*)World, Level);
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -2839,12 +2941,17 @@ static void GameThreadTick()
     static ULONGLONG LastTurbo = 0, LastKillFeed = 0, LastStorm = 0, LastGliders = 0;
 
     // The HUD is rebuilt between matches, so look for it again every couple of seconds.
-    static ULONGLONG LastBars = 0;
-    if (Now - LastBars >= 2000)
+    static ULONGLONG LastBars = 0, LastTips = 0;
+    if (Now - LastBars >= 2000 && TakeScanTurn(Now))
     {
         LastBars = Now;
         GTickStage = 1;
         LongHealthBarsTick();
+    }
+    else if (Now - LastTips >= 2000 && TakeScanTurn(Now))
+    {
+        LastTips = Now;
+        GTickStage = 1;
         RemoveBarTips();
     }
 
@@ -2876,6 +2983,7 @@ static void GameThreadTick()
         RunStep(8, L"RenameWeaponsTick", RenameWeaponsTick, Now);
         RunStep(9, L"RarityColorsTick", RarityColorsTick, Now);
         RunStep(10, L"AimAccuracyTick", AimAccuracyTick, Now);
+        RunStep(11, L"PotatoTick", PotatoTick, Now);
         GTickStage = 6;
     }
 
@@ -2893,7 +3001,7 @@ static void GameThreadTick()
         ReportStorm();
     }
 
-    if (!GGliderReportBroken && !GReportsBroken && Now - LastGliders >= 1000)
+    if (!GGliderReportBroken && !GReportsBroken && Now - LastGliders >= 1000 && TakeScanTurn(Now))
     {
         LastGliders = Now;
 

@@ -27,6 +27,7 @@ namespace GameOptions
     inline constexpr const wchar_t* NameLiftNames[] = { L"Not moved", L"Up 20", L"Up 40", L"Up 60", L"Up 80", L"Up 100", L"Up 130", L"Up 160" };
     inline std::atomic<bool> bTurboBuild{ false };   // also toggled by F7
     inline std::atomic<int> EditButton{ 0 };         // index into EditButtons
+    inline std::atomic<int> Potato{ 0 };             // potato graphics, 0 (off) to 15 (worst)
     inline HWND Menu = nullptr;
 
     // Buttons that can be the controller edit button when there is a hold time.
@@ -162,6 +163,8 @@ namespace GameOptions
         NameSize = (SizePick >= 0 && SizePick < 4) ? SizePick : 0;
         NameUp = (UpPick >= 0 && UpPick < 8) ? UpPick : 0;
         bTurboBuild = Read(L"TurboBuild") != 0;
+        const int PotatoPick = Read(L"Potato");
+        Potato = (PotatoPick >= 0 && PotatoPick <= 15) ? PotatoPick : 0;
         const int Button = Read(L"EditButton");
         EditButton = (Button >= 0 && Button < EditButtonCount) ? Button : 0;
     }
@@ -183,6 +186,7 @@ namespace GameOptions
         Write(L"NameSize", NameSize);
         Write(L"NameUp", NameUp);
         Write(L"TurboBuild", bTurboBuild);
+        Write(L"Potato", Potato);
     }
 
     // Sprinting is done by holding Left Shift for the player.
@@ -260,6 +264,12 @@ namespace GameOptions
                     (Id == 11 ? NameSize : NameUp) = Picked;
             }
             else if (Id == 10) bTurboBuild = Checked();
+            else if (Id == 13 && HIWORD(WParam) == CBN_SELCHANGE)
+            {
+                const int Picked = (int)SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
+                if (Picked >= 0 && Picked <= 15)
+                    Potato = Picked;
+            }
             else if (Id == 7 && HIWORD(WParam) == CBN_SELCHANGE)
             {
                 const auto Picked = SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
@@ -295,7 +305,7 @@ namespace GameOptions
         RegisterClassW(&Class);
 
         Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F3)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 540, nullptr, nullptr, Class.hInstance, nullptr);
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 100, 300, 600, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -340,6 +350,15 @@ namespace GameOptions
         for (const wchar_t* Item : NameLiftNames)
             SendMessageW(Lifts, CB_ADDSTRING, 0, (LPARAM)Item);
         SendMessageW(Lifts, CB_SETCURSEL, NameUp, 0);
+
+        Add(L"STATIC", L"Potato graphics (15 = worst, fastest)", 0, 484, 18, 0);
+        HWND Levels = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 504, 300, 13);
+        for (int i = 0; i <= 15; i++)
+        {
+            const std::wstring Item = i ? L"Level " + std::to_wstring(i) : std::wstring(L"Off");
+            SendMessageW(Levels, CB_ADDSTRING, 0, (LPARAM)Item.c_str());
+        }
+        SendMessageW(Levels, CB_SETCURSEL, Potato, 0);
 
         HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 208, 160, 4);
         int Selected = 0;

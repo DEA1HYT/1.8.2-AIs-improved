@@ -94,7 +94,8 @@ public:
 
 namespace BotAI
 {
-    int SpawnBots(const FVector& Origin, int Count, float ScatterRadius = 3000.f, const std::wstring& SpawnerDataAssetPath = L"");
+    int SpawnBots(const FVector& Origin, int Count, float ScatterRadius = 3000.f, const std::wstring& SpawnerDataAssetPath = L"",
+                  const FVector* ExactSpot = nullptr);   // put them here, not at a player start
 
     bool MoveSomeBotsToIsland(int MaxThisTick);
 

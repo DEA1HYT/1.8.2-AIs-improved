@@ -1722,6 +1722,7 @@ static void BuildExtrasTick(ULONGLONG Now)
 
 // ---- every gun except snipers is 65% less accurate, switched by the server's Misc tab ----
 static constexpr float kAccuracyKept = 0.35f;   // spread (and so the crosshair) is 1 / 0.35 = 2.86 times wider
+static constexpr float kPumpAccuracyKept = 0.5f;   // the pump shotgun on top of that: half as accurate again
 static std::map<float*, float> GSpreadValues;   // every gun's spread values, with what to put back after a steady aim
 static bool GWideSpread = true;                 // the server's setting
 static bool GPerfectAim = false;                // spread is zeroed for a steady aim right now
@@ -1782,7 +1783,11 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
     float* Value = (float*)(Row + SpreadOffset);
     auto Done = Values.find(Value);
     const float Normal = (Done != Values.end() && Done->second.second == *Value) ? Done->second.first : *Value;
-    const float Target = GWideSpread ? Normal / kAccuracyKept : Normal;
+    float Target = GWideSpread ? Normal / kAccuracyKept : Normal;
+
+    // "Shotgun_Standard" is the pump shotgun. Halved whether the server's setting is on or off.
+    if (std::string(RowName.c_str()).find("Shotgun_Standard") != std::string::npos)
+        Target /= kPumpAccuracyKept;
 
     if (*Value != Target)
     {
@@ -1943,12 +1948,12 @@ static void RenameWeaponsTick(ULONGLONG Now)
     }
 }
 
-// ---- epic and legendary assault rifles shoot slightly slower ----
-static constexpr float kScarFireRateKept = 0.9f;   // 10% slower
+// ---- epic and legendary assault rifle fire rate ----
+static constexpr float kScarFireRate = 5.3f;   // shots a second
 
 static void SlowScarFireRate()
 {
-    static std::map<float*, float> Slowed;   // every value we changed, with what we set it to
+    static std::map<float*, float> Slowed;   // every value we changed
 
     static auto Struct = FindStruct("FortRangedWeaponStats");
     if (!Struct)
@@ -1980,10 +1985,9 @@ static void SlowScarFireRate()
             if (Row && std::string(Name.c_str()).find("Assault_AutoHigh_Athena") != std::string::npos)
             {
                 float* Value = (float*)(Row + Offset);
-                auto Done = Slowed.find(Value);
-                if (*Value > 0.f && !(Done != Slowed.end() && Done->second == *Value))
+                if (*Value > 0.f && *Value != kScarFireRate)
                 {
-                    *Value *= kScarFireRateKept;
+                    *Value = kScarFireRate;
                     Slowed[Value] = *Value;
                     Changed++;
                 }
@@ -1993,7 +1997,7 @@ static void SlowScarFireRate()
     }
 
     if (Changed)
-        TellServer(L"epic/legendary AR fire rate lowered by 10% (" + std::to_wstring(Changed) + L" values).");
+        TellServer(L"epic/legendary AR fire rate set to 5.3 (" + std::to_wstring(Changed) + L" values).");
 }
 
 // Re-applied all match, so guns whose tables load late get it too.

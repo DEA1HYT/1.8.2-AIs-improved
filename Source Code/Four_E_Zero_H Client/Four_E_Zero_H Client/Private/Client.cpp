@@ -11,7 +11,7 @@
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
-#include "../Public/MapPicture.h"
+#include "../Public/MapServer.h"
 #include <fstream>
 #include <cmath>
 #include <algorithm>
@@ -1481,6 +1481,15 @@ static void BuildImmediatelyTick()
     if (!GameOptions::GameIsForeground() || (GetAsyncKeyState(VK_LBUTTON) & 0x8000))
         return;
 
+    // A controller player gets a trigger pull: a mouse click would switch the game to keyboard.
+    if (GameOptions::bOnPad)
+    {
+        XINPUT_STATE Pad{};
+        if (GameOptions::GetPadOG && GameOptions::ReadPad(Pad) && Pad.Gamepad.bRightTrigger <= 40)
+            GameOptions::PadClickUntil = GetTickCount64() + 50;
+        return;
+    }
+
     Input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
     SendInput(1, &Input, sizeof(Input));
     bReleaseNext = true;
@@ -2382,6 +2391,37 @@ static int DumpHudList(const wchar_t* File)
         Out << Faults << L",";
     Out << L"\n";
 
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = (const UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"MaterialInstanceDynamic")
+            continue;
+
+        const int32 ParentOffset = ReflectedOffset(Object, "Parent");
+        const UObject* Parent = ParentOffset >= 0 ? GetFromOffset<UObject*>(Object, (uint32)ParentOffset) : nullptr;
+        const std::wstring ParentName = Parent ? WideObjectName(Parent) : L"";
+        if (ParentName.find(L"Map") == std::wstring::npos)
+            continue;
+
+        Out << L"MAPMATERIAL " << WideObjectName(Object) << L" parent=" << ParentName;
+
+        const int32 Offset = ReflectedOffset(Object, "TextureParameterValues");
+        if (Offset >= 0)
+        {
+            uint8* Data = *(uint8**)(__int64(Object) + Offset);
+            const int32 Num = *(int32*)(__int64(Object) + Offset + 8);
+
+            for (int n = 0; Data && n < Num && n < 64; n++)
+            {
+                const auto Parameter = ((FName*)(Data + n * 0x20))->ToString();
+                const UObject* Value = *(const UObject**)(Data + n * 0x20 + 8);
+                Out << L" " << Parameter.c_str() << L"=" << (Value ? WideObjectName(Value) : L"none");
+            }
+        }
+        Out << L"\n";
+    }
+    Out.flush();
+
     // Every UI element of this game that is not hidden, itself or through something it sits in.
     static auto WidgetClass = FindClass("Widget");
     if (!WidgetClass)
@@ -2458,7 +2498,7 @@ static int DumpHudList(const wchar_t* File)
 
     // For the map's player icon: the pictures held by map and player objects, and whether
     // this build can load a picture from a file.
-    Out << L"IMPORT ImportFileAsTexture2D=" << (TUObjectArray::FindObject("ImportFileAsTexture2D") != nullptr) << L"\n";
+    Out << L"IMPORT AsyncTaskDownloadImage=" << (TUObjectArray::FindObject("AsyncTaskDownloadImage", 0x20) != nullptr) << L"\n";
 
     static auto Brush = FindStruct("SlateBrush");
     const uint32 Resource = Brush ? Brush->GetOffset("ResourceObject") : (uint32)-1;
@@ -3068,91 +3108,167 @@ static void PotatoTick(ULONGLONG)
 }
 
 // ---- your own map picture ----
-// The picture built into the DLL (MapPicture.h) is loaded into the game and put where the map material
-// takes its picture from, so the game's own files are left alone.
-static bool SaveMapPicture(const std::wstring& Path)
+// This game build cannot load a picture from a file, but it can download one. The picture built into
+// the DLL is served to it from this PC (MapServer.cpp) and put where the map material takes its picture
+// from, so the game's own files are left alone.
+static std::unordered_set<const UObject*> DownloadedPictures()
 {
-    const HANDLE File = CreateFileW(Path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (File == INVALID_HANDLE_VALUE)
+    std::unordered_set<const UObject*> Found;
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (Object && Object->Class && !Object->IsDefaultObject() &&
+            WideObjectName((const UObject*)Object->Class) == L"Texture2DDynamic")
+            Found.insert((const UObject*)Object);
+    }
+    return Found;
+}
+
+// The map's own picture, as named by the game state.
+static const UObject* OriginalMapPicture()
+{
+    auto World = UWorld::GetWorld();
+    auto State = World ? (const UObject*)World->GameState : nullptr;
+    if (!State)
+        return nullptr;
+
+    const int32 Offset = ReflectedOffset(State, "MinimapBackgroundImage");
+    return Offset >= 0 ? GetFromOffset<UObject*>(State, (uint32)Offset) : nullptr;
+}
+
+static bool IsMapMaterial(const UObject* Object)
+{
+    if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"MaterialInstanceDynamic")
         return false;
 
-    DWORD Written = 0;
-    const bool bOk = WriteFile(File, kMapPicture, (DWORD)sizeof(kMapPicture), &Written, nullptr) && Written == sizeof(kMapPicture);
-    CloseHandle(File);
-    return bOk;
+    auto World = UWorld::GetWorld();
+    auto State = World ? (const UObject*)World->GameState : nullptr;
+    const int32 MidOffset = State ? ReflectedOffset(State, "MinimapBackgroundMID") : -1;
+    if (MidOffset >= 0 && GetFromOffset<UObject*>(State, (uint32)MidOffset) == Object)
+        return true;
+
+    const int32 ParentOffset = ReflectedOffset(Object, "Parent");
+    const UObject* Parent = ParentOffset >= 0 ? GetFromOffset<UObject*>(Object, (uint32)ParentOffset) : nullptr;
+    return Parent && WideObjectName(Parent).find(L"MiniMapBackground") != std::wstring::npos;
+}
+
+static void SetTextureParameter(UObject* Material, FName Name, UObject* Value)
+{
+    struct
+    {
+        FName Name;
+        UObject* Value;
+    } Set{ Name, Value };
+
+    if (auto Function = Material->GetFunction("SetTextureParameterValue"))
+        Material->ProcessEvent((UFunction*)Function, &Set);
 }
 
 static void MapTextureTick(ULONGLONG Now)
 {
-    static ULONGLONG LastRun = 0;
+    static ULONGLONG LastRun = 0, AskedAt = 0;
     static UObject* Picture = nullptr;
-    static bool bSaid = false;
+    static std::unordered_set<const UObject*> Before;
+    static int Attempts = 0, HitsBefore = 0;
 
-    if (Now - LastRun < 2000 || !LocalController() || !TakeScanTurn(Now))
+    // While a download is on its way, look often: nothing holds the new picture yet.
+    if (Now - LastRun < (AskedAt ? 100u : 2000u) || !LocalController() || !TakeScanTurn(Now))
         return;
     LastRun = Now;
 
+    if (!Picture && !AskedAt)
+    {
+        if (Attempts >= 3)
+            return;
+
+        const int Port = MapServer::Start();
+        auto Class = (UClass*)TUObjectArray::FindObject("AsyncTaskDownloadImage", 0x20);
+        UObject* Library = Class ? (UObject*)Class->GetDefaultObj() : nullptr;
+        auto Download = Library ? Library->GetFunction("DownloadImage") : nullptr;
+        GMapFunction = Download != nullptr;
+
+        if (!Port || !Download)
+        {
+            Attempts = 3;
+            TellServer(!Port ? L"map picture: could not open a local port for it."
+                             : L"map picture: this build cannot download pictures.");
+            return;
+        }
+
+        Attempts++;
+        Before = DownloadedPictures();
+        HitsBefore = MapServer::Hits();
+
+        const std::wstring Url = L"http://127.0.0.1:" + std::to_wstring(Port) + L"/FourEZeroH_map.jpg";
+        struct
+        {
+            FString Url;
+            UObject* Result;
+        } Params{ FString(Url.c_str()), nullptr };
+
+        Library->ProcessEvent((UFunction*)Download, &Params);
+        AskedAt = Now;
+        return;
+    }
+
     if (!Picture)
     {
-        // The game can only load a picture from a file, so the built-in one is written out first.
-        wchar_t Folder[MAX_PATH] = L".";
-        GetEnvironmentVariableW(L"LOCALAPPDATA", Folder, MAX_PATH);
-        static const std::wstring Path = std::wstring(Folder) + L"\\FourEZeroH_map.jpg";
-        static const bool bSaved = SaveMapPicture(Path);
+        const bool bServed = MapServer::Hits() > HitsBefore;
 
-        static auto Import = (UFunction*)TUObjectArray::FindObject("ImportFileAsTexture2D");
-        GMapFunction = Import != nullptr;
-        auto Library = Import && bSaved ? ((UClass*)Import->Outer)->GetDefaultObj() : nullptr;
-
-        if (Library)
+        if (bServed)
         {
-            struct
-            {
-                const void* WorldContext;
-                FString Filename;
-                UObject* Result;
-            } Params{ UWorld::GetWorld(), FString(Path.c_str()), nullptr };
+            std::vector<const UObject*> New;
+            for (auto Found : DownloadedPictures())
+                if (!Before.count(Found))
+                    New.push_back(Found);
 
-            Library->ProcessEvent(Import, &Params);
-            Picture = Params.Result;
+            if (New.size() == 1)
+                Picture = (UObject*)New[0];
         }
 
         if (!Picture)
         {
-            if (!bSaid)
-                TellServer(Import ? L"map picture: the file could not be loaded." : L"map picture: this build cannot load pictures from files.");
-            bSaid = true;
+            if (Now - AskedAt > 15000)
+            {
+                AskedAt = 0;
+                if (Attempts >= 3)
+                    TellServer(bServed ? L"map picture: it was downloaded but the game made no picture from it."
+                                       : L"map picture: the game's request never reached the DLL (is a redirect catching 127.0.0.1?).");
+            }
             return;
         }
 
         // Kept for the whole game, or it is thrown away between matches.
         TUObjectArray::GetItemByIndex(Picture->Index)->Flags |= 0x40000000;
         GMapLoaded = 1;
+        AskedAt = 0;
     }
 
-    struct
-    {
-        FName Name;
-        UObject* Value;
-    } Set{ FName(L"MapTexture"), Picture };
+    const UObject* Original = OriginalMapPicture();
+    const FName Usual(L"MapTexture");
 
     GMapMaterials = 0;
     for (int i = 0; i < TUObjectArray::Num(); i++)
     {
         auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
-        if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"MaterialInstanceDynamic")
+        if (!IsMapMaterial((const UObject*)Object))
             continue;
 
-        const int32 ParentOffset = ReflectedOffset((const UObject*)Object, "Parent");
-        const UObject* Parent = ParentOffset >= 0 ? GetFromOffset<UObject*>(Object, (uint32)ParentOffset) : nullptr;
-        if (!Parent || WideObjectName(Parent).find(L"MiniMapBackground") == std::wstring::npos)
-            continue;
+        SetTextureParameter(Object, Usual, Picture);
 
-        if (auto Function = Object->GetFunction("SetTextureParameterValue"))
+        // Also whichever setting holds the map's own picture, in case it goes by another name.
+        const int32 Offset = ReflectedOffset((const UObject*)Object, "TextureParameterValues");
+        if (Offset >= 0 && Original)
         {
-            Object->ProcessEvent((UFunction*)Function, &Set);
-            GMapMaterials++;
+            uint8* Data = *(uint8**)(__int64(Object) + Offset);
+            const int32 Num = *(int32*)(__int64(Object) + Offset + 8);
+
+            for (int n = 0; Data && n < Num && n < 64; n++)
+                if (*(const UObject**)(Data + n * 0x20 + 8) == Original)
+                    SetTextureParameter(Object, *(FName*)(Data + n * 0x20), Picture);
         }
+
+        GMapMaterials++;
     }
 }
 

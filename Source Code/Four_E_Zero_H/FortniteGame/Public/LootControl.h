@@ -183,6 +183,15 @@ namespace LootControl
         }
 
         auto Def = Row->ItemDefinition.Get();
+
+        // Added in 1.8, so never in 1.6 loot: Slurp Juice and the pumpkin launcher.
+        if (Def)
+        {
+            const std::string Id = Def->Name.ToString().c_str();
+            if (Id.find("PurpleStuff") != std::string::npos || Id.find("Pumpkin") != std::string::npos)
+                return 0.f;
+        }
+
         std::lock_guard<std::mutex> Guard(Lock);
         auto Found = Items.find(Def);
         return Found == Items.end() ? 1.f : Found->second.Rate[Where] / 100.f;

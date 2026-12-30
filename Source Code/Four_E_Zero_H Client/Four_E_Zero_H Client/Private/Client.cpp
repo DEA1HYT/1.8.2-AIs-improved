@@ -1731,7 +1731,7 @@ static bool GPerfectAim = false;                // spread is zeroed for a steady
 
 // What happened, shown on the first line of the F3 HUD list.
 static int GSpreadGuns = 0, GSpreadWritten = 0, GSpreadBad = 0;
-static int GStepFaults[18] = {};
+static int GStepFaults[19] = {};
 static int GMapFunction = 0, GMapLoaded = 0, GMapMaterials = 0;   // for the F3 list
 
 // A gun's link to its row in a stats table.
@@ -3176,7 +3176,7 @@ static void RunStep(int Index, const wchar_t* Name, void (*Step)(ULONGLONG), ULO
 
     // A step that keeps crashing rests for 30 seconds and is then tried again, so that a few crashes
     // (while a map is loading, say) do not switch an option off until the game is restarted.
-    static ULONGLONG RestUntil[18] = {};
+    static ULONGLONG RestUntil[19] = {};
     if (Now < RestUntil[Index] || !StepFaulted(Step, Now))
         return;
     if (Faults[Index] >= 2)
@@ -3455,12 +3455,14 @@ static FIconDownload GRarityPictures[5] = {
     { L"FourEZeroH_rarity4.png", [] { return MapServer::RarityHits(4); } },
 };
 
+static FIconDownload GCompassPicture{ L"FourEZeroH_compass.png", MapServer::CompassHits };
+
 static bool IconOnItsWay()
 {
     for (const auto& Picture : GRarityPictures)
         if (Picture.AskedAt)
             return true;
-    return GPlayersIcon.AskedAt || GArrowIcon.AskedAt;
+    return GPlayersIcon.AskedAt || GArrowIcon.AskedAt || GCompassPicture.AskedAt;
 }
 
 static bool IconOnItsWay();
@@ -3705,14 +3707,93 @@ static void SetPicture(UObject* Image, const char* FunctionName, UObject* Textur
     }
 }
 
+// Our layers were added last, so they cover everything in the slot, including the ammo count.
+// This takes every other child except the card and our layers out, and adds it again on top.
+static void RaiseAboveLayers(UObject* Overlay, UObject* Back, UObject* Front)
+{
+    auto Count = Overlay->GetFunction("GetChildrenCount");
+    auto At = Overlay->GetFunction("GetChildAt");
+    auto Remove = Overlay->GetFunction("RemoveChild");
+    auto Add = Overlay->GetFunction("AddChildToOverlay");
+    if (!Count || !At || !Remove || !Add)
+        return;
+
+    int32 Number = 0;
+    Overlay->ProcessEvent((UFunction*)Count, &Number);
+
+    std::vector<UObject*> Others;
+    std::wstring Report = L"hotbar slot children:";
+    bool bCardFound = false;
+    for (int32 i = 0; i < Number; i++)
+    {
+        struct { int32 Index; UObject* Child; } Get{ i, nullptr };
+        Overlay->ProcessEvent((UFunction*)At, &Get);
+        if (!Get.Child || Get.Child == Back || Get.Child == Front)
+            continue;
+
+        const std::wstring& Class = WideObjectName((const UObject*)Get.Child->Class);
+        Report += L" " + Class + L":" + WideObjectName((const UObject*)Get.Child);
+        if (Class.find(L"ItemCard") != std::wstring::npos)
+            bCardFound = true;
+        else
+            Others.push_back(Get.Child);
+    }
+
+    static bool bReported = false;
+    if (!bReported)
+    {
+        bReported = true;
+        TellServer(Report);
+    }
+    // Without knowing which child is the card, moving things could put the card over our layers.
+    if (!bCardFound)
+        return;
+
+    for (UObject* Child : Others)
+    {
+        float Padding[4] = {};
+        uint8 Horizontal = 0, Vertical = 0;
+        const int32 SlotOffset = ReflectedOffset(Child, "Slot");
+        UObject* Old = SlotOffset >= 0 ? GetFromOffset<UObject*>(Child, (uint32)SlotOffset) : nullptr;
+        if (!Old)
+            continue;
+        const int32 P = ReflectedOffset(Old, "Padding");
+        const int32 H = ReflectedOffset(Old, "HorizontalAlignment");
+        const int32 V = ReflectedOffset(Old, "VerticalAlignment");
+        if (P < 0 || H < 0 || V < 0)
+            continue;
+        memcpy(Padding, (const uint8*)Old + P, sizeof(Padding));
+        Horizontal = *((const uint8*)Old + H);
+        Vertical = *((const uint8*)Old + V);
+
+        struct { UObject* Content; bool bRemoved; } Take{ Child, false };
+        Overlay->ProcessEvent((UFunction*)Remove, &Take);
+        struct { UObject* Content; UObject* Slot; } Put{ Child, nullptr };
+        Overlay->ProcessEvent((UFunction*)Add, &Put);
+        if (!Put.Slot)
+            continue;
+
+        if (auto Function = Put.Slot->GetFunction("SetPadding"))
+            Put.Slot->ProcessEvent((UFunction*)Function, Padding);
+        if (auto Function = Put.Slot->GetFunction("SetHorizontalAlignment"))
+            Put.Slot->ProcessEvent((UFunction*)Function, &Horizontal);
+        if (auto Function = Put.Slot->GetFunction("SetVerticalAlignment"))
+            Put.Slot->ProcessEvent((UFunction*)Function, &Vertical);
+    }
+}
+
+// How much bigger than the slot the weapon picture is drawn. Raise or lower to taste.
+static constexpr float HotbarIconScale = 1.3f;
+
 static void HotbarGradientTick(ULONGLONG Now)
 {
-    static ULONGLONG LastRun = 0;
+    static ULONGLONG LastRun = 0, ChangedAt = 0;
     static FSlotLayers Layers[6];
+    static uint8 LastIds[6][16] = {};
 
-    if (Now - LastRun < 500 || !LocalController() || !TakeScanTurn(Now))
+    // Runs every tick. The object scan further down only happens when needed.
+    if (!LocalController())
         return;
-    LastRun = Now;
 
     bool bReady = true;
     for (auto& Picture : GRarityPictures)
@@ -3742,6 +3823,38 @@ static void HotbarGradientTick(ULONGLONG Now)
     const uint8* SlotArray = (const uint8*)Bars + PrimaryOffset + SlotsOffset;
     const uint8* SlotData = *(const uint8* const*)SlotArray;
     const int32 SlotCount = *(const int32*)(SlotArray + 8);
+
+    // Has any slot changed? This is cheap, so it is checked every time.
+    bool bChanged = false;
+    for (int n = 0; n < 6; n++)
+    {
+        uint8 Current[16] = {};
+        if (SlotData && n < SlotCount)
+        {
+            const uint8* Ids = SlotData + n * SlotSize + ItemsOffset;
+            const uint8* Id = *(const uint8* const*)Ids;
+            if (Id && *(const int32*)(Ids + 8) > 0)
+                memcpy(Current, Id, 16);
+        }
+        if (memcmp(Current, LastIds[n], 16) == 0)
+            continue;
+
+        memcpy(LastIds[n], Current, 16);
+        bChanged = true;
+        // Take the old item's picture away at once.
+        if (StillThere(Layers[n].Back, Layers[n].BackIndex))
+            SetShown(Layers[n].Back, false);
+        if (StillThere(Layers[n].Front, Layers[n].FrontIndex))
+            SetShown(Layers[n].Front, false);
+    }
+    if (bChanged)
+        ChangedAt = Now;
+
+    // Scan at once on a change, often just after it (the new card may not exist yet), else now and then.
+    const ULONGLONG Wait = Now - ChangedAt < 600 ? 50 : 500;
+    if (!bChanged && Now - LastRun < Wait)
+        return;
+    LastRun = Now;
 
     UObject* Overlays[6] = {};
     std::vector<const UObject*> Items, Materials;
@@ -3788,6 +3901,12 @@ static void HotbarGradientTick(ULONGLONG Now)
             Layer.Front = Layer.Back ? AddLayer(Overlay, 6.f) : nullptr;
             if (!Layer.Front)
                 continue;
+            RaiseAboveLayers(Overlay, Layer.Back, Layer.Front);
+            if (auto Function = Layer.Front->GetFunction("SetRenderScale"))
+            {
+                float Scale[2] = { HotbarIconScale, HotbarIconScale };
+                Layer.Front->ProcessEvent((UFunction*)Function, Scale);
+            }
             Layer.Overlay = Overlay;
             Layer.BackIndex = Layer.Back->Index;
             Layer.FrontIndex = Layer.Front->Index;
@@ -3849,6 +3968,196 @@ static void HotbarGradientTick(ULONGLONG Now)
     }
 }
 
+// ---- compass tabs around the mini map ----
+// Sizes are fractions of the mini map's width, measured from the reference screenshot.
+static constexpr float CompassTabDepth = 0.088f;
+static constexpr float CompassFontSize = 0.056f;
+
+static std::wstring PathWithin(const UObject* Object, const wchar_t* Part, bool& bLive, int& Depth)
+{
+    std::wstring Found;
+    bLive = false;
+    Depth = 0;
+    for (auto At = Object; At; At = (const UObject*)At->Outer, Depth++)
+    {
+        const std::wstring& Name = WideObjectName(At);
+        if (Name.find(Part) != std::wstring::npos)
+            Found = Name;
+        bLive |= Name.find(L"FortGameInstance") != std::wstring::npos;
+    }
+    return Found;
+}
+
+static UObject* HeldObject(const UObject* Object, const char* Property)
+{
+    const int32 Offset = Object ? ReflectedOffset(Object, Property) : -1;
+    return Offset >= 0 ? GetFromOffset<UObject*>(Object, (uint32)Offset) : nullptr;
+}
+
+static bool IsOverlay(const UObject* Object)
+{
+    return Object && WideObjectName((const UObject*)Object->Class) == L"Overlay";
+}
+
+// Width of a widget in HUD units, or 0 if it has not been drawn yet.
+static float WidthOf(UObject* Widget)
+{
+    static auto Class = (UClass*)TUObjectArray::FindObject("SlateBlueprintLibrary", 0x20);
+    UObject* Library = Class ? (UObject*)Class->GetDefaultObj() : nullptr;
+    auto Measure = Library ? Library->GetFunction("GetLocalSize") : nullptr;
+    auto Geometry = Widget->GetFunction("GetCachedGeometry");
+    if (!Measure || !Geometry)
+        return 0.f;
+
+    const uint32 Result = Geometry->GetOffset("ReturnValue");
+    const uint32 Input = Measure->GetOffset("Geometry");
+    const uint32 Output = Measure->GetOffset("ReturnValue");
+    const int32 Size = Geometry->GetPropertiesSize() - (int32)Result;
+    if (Result > 0x100 || Input > 0x100 || Output > 0x100 || Size <= 0 || Size > 0x80)
+        return 0.f;
+
+    alignas(16) uint8 Found[0x200] = {};
+    alignas(16) uint8 Ask[0x200] = {};
+    Widget->ProcessEvent((UFunction*)Geometry, Found);
+    memcpy(Ask + Input, Found + Result, Size);
+    Library->ProcessEvent((UFunction*)Measure, Ask);
+    return *(const float*)(Ask + Output);
+}
+
+// A letter in the middle of the overlay, in the health bar's font, then moved out to its tab.
+static void AddLetter(UObject* Overlay, const UObject* HealthText, const wchar_t* Letter, float X, float Y, float Width)
+{
+    static auto TextClass = (UClass*)FindClass("TextBlock");
+    static auto Info = FindStruct("SlateFontInfo");
+    auto Add = Overlay->GetFunction("AddChildToOverlay");
+    const int32 FontOffset = ReflectedOffset(HealthText, "Font");
+    if (!TextClass || !Info || !Add || FontOffset < 0)
+        return;
+
+    UObject* Text = (UObject*)UGameplayStatics::SpawnObject(TextClass, (UObject*)Overlay->Outer);
+    if (!Text)
+        return;
+
+    struct { UObject* Content; UObject* Slot; } Put{ Text, nullptr };
+    Overlay->ProcessEvent((UFunction*)Add, &Put);
+    if (!Put.Slot)
+        return;
+
+    uint8 Centre = 2;
+    if (auto Function = Put.Slot->GetFunction("SetHorizontalAlignment"))
+        Put.Slot->ProcessEvent((UFunction*)Function, &Centre);
+    if (auto Function = Put.Slot->GetFunction("SetVerticalAlignment"))
+        Put.Slot->ProcessEvent((UFunction*)Function, &Centre);
+
+    FText Shown = MakeText(Letter);
+    if (auto Function = Text->GetFunction("SetText"))
+        Text->ProcessEvent((UFunction*)Function, &Shown);
+
+    const int32 Size = Info->GetPropertiesSize();
+    const uint32 SizeOffset = Info->GetOffset("Size");
+    uint8 Font[0x200] = {};
+    if (Size > 0 && Size <= (int32)sizeof(Font) && SizeOffset != (uint32)-1)
+    {
+        memcpy(Font, (const uint8*)HealthText + FontOffset, Size);
+        *(int32*)(Font + SizeOffset) = (int32)(Width * CompassFontSize + 0.5f);
+        if (auto Function = Text->GetFunction("SetFont"))
+            Text->ProcessEvent((UFunction*)Function, Font);
+    }
+
+    if (auto Function = Text->GetFunction("SetRenderTranslation"))
+    {
+        float By[2] = { X * Width, Y * Width };
+        Text->ProcessEvent((UFunction*)Function, By);
+    }
+}
+
+static void CompassTick(ULONGLONG Now)
+{
+    static ULONGLONG LastRun = 0;
+    static UObject* Tabs = nullptr;
+    static int32 TabsIndex = -1;
+
+    if (Now - LastRun < 2000 || !LocalController() || !TakeScanTurn(Now))
+        return;
+    LastRun = Now;
+
+    // Still there, so this HUD already has its compass.
+    if (StillThere(Tabs, TabsIndex) || !FetchIcon(GCompassPicture, Now))
+        return;
+
+    static auto WidgetClass = FindClass("Widget");
+    if (!WidgetClass)
+        return;
+
+    UObject* Map = nullptr;
+    const UObject* HealthText = nullptr;
+    int Best = 1000;
+    std::wstring Seen;
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || !Object->IsA(WidgetClass) || Object->IsDefaultObject())
+            continue;
+
+        bool bLive = false;
+        int Depth = 0;
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
+        if (Class.find(L"TextBlock") != std::wstring::npos &&
+            !PathWithin((const UObject*)Object, L"HitPointBarHealth", bLive, Depth).empty() && bLive)
+            HealthText = (const UObject*)Object;
+
+        const std::wstring Name = Lowered(WideObjectName((const UObject*)Object) + L" " + Class);
+        if (Name.find(L"minimap") == std::wstring::npos)
+            continue;
+        PathWithin((const UObject*)Object, L"AthenaHUD", bLive, Depth);
+        if (!bLive)
+            continue;
+
+        Seen += L" " + Class + L":" + WideObjectName((const UObject*)Object);
+        if (Depth < Best)
+        {
+            Best = Depth;
+            Map = Object;
+        }
+    }
+
+    // The overlay to draw in: the mini map's own root, itself, or what it sits in.
+    UObject* Overlay = HeldObject(HeldObject(Map, "WidgetTree"), "RootWidget");
+    if (!IsOverlay(Overlay))
+        Overlay = IsOverlay(Map) ? Map : HeldObject(HeldObject(Map, "Slot"), "Parent");
+
+    const float Width = IsOverlay(Overlay) ? WidthOf(Overlay) : 0.f;
+    if (!HealthText || Width < 50.f)
+    {
+        static bool bReported = false;
+        if (!bReported)
+        {
+            bReported = true;
+            TellServer(std::wstring(L"compass waiting: healthText=") + (HealthText ? L"1" : L"0") +
+                L" width=" + std::to_wstring((int)Width) + L" minimap widgets:" + Seen);
+        }
+        return;
+    }
+
+    UObject* Image = AddLayer(Overlay, 0.f);
+    if (!Image)
+        return;
+    Tabs = Image;
+    TabsIndex = Image->Index;
+    SetPicture(Image, "SetBrushFromTextureDynamic", GCompassPicture.Picture);
+    if (auto Function = Image->GetFunction("SetRenderScale"))
+    {
+        float Scale[2] = { 1.f + 2.f * CompassTabDepth, 1.f + 2.f * CompassTabDepth };
+        Image->ProcessEvent((UFunction*)Function, Scale);
+    }
+    SetShown(Image, true);
+
+    AddLetter(Overlay, HealthText, L"N", 0.000f, -0.536f, Width);
+    AddLetter(Overlay, HealthText, L"S", 0.000f, 0.542f, Width);
+    AddLetter(Overlay, HealthText, L"W", -0.548f, 0.006f, Width);
+    AddLetter(Overlay, HealthText, L"E", 0.515f, 0.014f, Width);
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -3907,6 +4216,7 @@ static void GameThreadTick()
         RunStep(15, L"PlayerIconTick", PlayerIconTick, Now);
         RunStep(16, L"MapArrowTick", MapArrowTick, Now);
         RunStep(17, L"HotbarGradientTick", HotbarGradientTick, Now);
+        RunStep(18, L"CompassTick", CompassTick, Now);
         GTickStage = 6;
     }
 

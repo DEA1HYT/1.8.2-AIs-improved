@@ -10,6 +10,7 @@
 #include <cwctype>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <fstream>
 #include <cmath>
 #include <algorithm>
@@ -2450,6 +2451,59 @@ static int DumpHudList(const wchar_t* File)
 
         Written++;
         Out.flush();
+    }
+
+    // For the map's player icon: the pictures held by map and player objects, and whether
+    // this build can load a picture from a file.
+    Out << L"IMPORT ImportFileAsTexture2D=" << (TUObjectArray::FindObject("ImportFileAsTexture2D") != nullptr) << L"\n";
+
+    static auto Brush = FindStruct("SlateBrush");
+    const uint32 Resource = Brush ? Brush->GetOffset("ResourceObject") : (uint32)-1;
+
+    std::unordered_set<const void*> Real;
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+        Real.insert(TUObjectArray::GetObjectByIndex(i));
+
+    for (int i = 0; i < TUObjectArray::Num() && Written < 30000; i++)
+    {
+        auto Object = (const UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
+        if (Class.find(L"Map") == std::wstring::npos && Class.find(L"PlayerState") == std::wstring::npos &&
+            Class.find(L"PlayerPawn") == std::wstring::npos && Class.find(L"GameState") == std::wstring::npos)
+            continue;
+
+        for (const UStruct* Struct = Object->Class; Struct; Struct = Struct->GetSuper())
+            for (const UField* Property = Struct->GetChildren(); Property; Property = Property->GetNext())
+            {
+                const std::wstring& Kind = WideObjectName((const UObject*)Property->Class);
+                const std::wstring& Name = WideObjectName((const UObject*)Property);
+                const uint32 Offset = GetFromOffset<uint32>(Property, Offsets::Offset_Internal);
+                const UObject* Held = nullptr;
+
+                if (Kind == L"ObjectProperty")
+                    Held = GetFromOffset<UObject*>((UObject*)Object, Offset);
+                else if (Kind == L"StructProperty" && Resource != (uint32)-1 &&
+                         (Name.find(L"Brush") != std::wstring::npos || Name.find(L"Icon") != std::wstring::npos))
+                    Held = GetFromOffset<UObject*>((UObject*)Object, Offset + Resource);
+                else
+                    continue;
+
+                // A struct merely named like a picture may hold anything here, so check it is a real object.
+                if (!Held || !Real.count(Held) || !Held->Class)
+                    continue;
+
+                const std::wstring& HeldClass = WideObjectName((const UObject*)Held->Class);
+                if (HeldClass.find(L"Texture") == std::wstring::npos && HeldClass.find(L"Material") == std::wstring::npos)
+                    continue;
+
+                Out << L"MAPPICTURE " << Class << L" " << WideObjectName(Object) << L" . " << Name << L" = " << HeldClass
+                    << L" " << WideObjectName(Held) << L"\n";
+                Written++;
+                Out.flush();
+            }
     }
     return Written;
 }

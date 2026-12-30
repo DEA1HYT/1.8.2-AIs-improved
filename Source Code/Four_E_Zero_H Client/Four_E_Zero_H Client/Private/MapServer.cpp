@@ -5,6 +5,7 @@
 #include <string>
 #include <thread>
 #include "../Public/MapPicture.h"
+#include "../Public/PlayerIcon.h"
 #include "../Public/MapServer.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -12,6 +13,8 @@
 namespace
 {
     std::atomic<int> GHits{ 0 };
+    std::atomic<int> GIconHits{ 0 };
+    std::atomic<int> GArrowHits{ 0 };
 
     bool SendAll(SOCKET Client, const char* Data, int Size)
     {
@@ -42,14 +45,36 @@ namespace
             setsockopt(Client, SOL_SOCKET, SO_SNDTIMEO, (const char*)&Timeout, sizeof(Timeout));
 
             char Request[4096];
-            if (recv(Client, Request, sizeof(Request), 0) > 0)
+            const int Received = recv(Client, Request, sizeof(Request), 0);
+            if (Received > 0)
             {
-                const std::string Header = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: " +
-                    std::to_string(sizeof(kMapPicture)) + "\r\nConnection: close\r\n\r\n";
+                // The file name in the request says which picture is wanted.
+                const std::string Line(Request, Received);
+                const char* Body = (const char*)kMapPicture;
+                int Size = (int)sizeof(kMapPicture);
+                const char* Type = "image/jpeg";
+                std::atomic<int>* Count = &GHits;
 
-                if (SendAll(Client, Header.c_str(), (int)Header.size()) &&
-                    SendAll(Client, (const char*)kMapPicture, (int)sizeof(kMapPicture)))
-                    GHits++;
+                if (Line.find("FourEZeroH_players.png") != std::string::npos)
+                {
+                    Body = (const char*)kPlayerIcon;
+                    Size = (int)sizeof(kPlayerIcon);
+                    Type = "image/png";
+                    Count = &GIconHits;
+                }
+                else if (Line.find("FourEZeroH_arrow.png") != std::string::npos)
+                {
+                    Body = (const char*)kMapArrow;
+                    Size = (int)sizeof(kMapArrow);
+                    Type = "image/png";
+                    Count = &GArrowHits;
+                }
+
+                const std::string Header = std::string("HTTP/1.1 200 OK\r\nContent-Type: ") + Type +
+                    "\r\nContent-Length: " + std::to_string(Size) + "\r\nConnection: close\r\n\r\n";
+
+                if (SendAll(Client, Header.c_str(), (int)Header.size()) && SendAll(Client, Body, Size))
+                    (*Count)++;
             }
 
             shutdown(Client, SD_SEND);
@@ -94,4 +119,14 @@ int MapServer::Start()
 int MapServer::Hits()
 {
     return GHits;
+}
+
+int MapServer::IconHits()
+{
+    return GIconHits;
+}
+
+int MapServer::ArrowHits()
+{
+    return GArrowHits;
 }

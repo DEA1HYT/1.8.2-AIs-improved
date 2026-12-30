@@ -5,5 +5,6 @@ namespace MapServer
     int Start();   // the port it listens on, or 0 if it could not be opened
     int Hits();        // how many times the map picture has been sent
     int IconHits();    // how many times the players-left icon has been sent
+    int RarityHits(int Rarity);   // 0 common to 4 legendary
     int ArrowHits();   // how many times the map arrow has been sent
 }

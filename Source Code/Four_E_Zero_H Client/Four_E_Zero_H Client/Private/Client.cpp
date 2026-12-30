@@ -9,6 +9,7 @@
 #include <vector>
 #include <cwctype>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include "../Public/MapServer.h"
@@ -1723,6 +1724,7 @@ static void BuildExtrasTick(ULONGLONG Now)
 // ---- every gun except snipers is 65% less accurate, switched by the server's Misc tab ----
 static constexpr float kAccuracyKept = 0.35f;   // spread (and so the crosshair) is 1 / 0.35 = 2.86 times wider
 static constexpr float kPumpAccuracyKept = 0.5f;   // the pump shotgun on top of that: half as accurate again
+static constexpr float kHipAccuracyKept = 0.5f;    // every gun, snipers too, only when NOT aiming down sights
 static std::map<float*, float> GSpreadValues;   // every gun's spread values, with what to put back after a steady aim
 static bool GWideSpread = true;                 // the server's setting
 static bool GPerfectAim = false;                // spread is zeroed for a steady aim right now
@@ -1776,26 +1778,46 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
             Rate = 10.f;
     }
 
-    if (std::string(RowName.c_str()).find("Sniper") != std::string::npos)
-        return;
-
-    // Only Spread is widened: SpreadDownsights multiplies it, so aiming is widened by the same amount.
+    // Spread is the hip-fire value and SpreadDownsights multiplies it while aiming. So Spread is widened,
+    // and SpreadDownsights is shrunk by the same amount, which leaves aiming at the game's normal accuracy.
     float* Value = (float*)(Row + SpreadOffset);
+    if (*Value <= 0.f)
+        return;   // zeroed by "100% sniper accuracy": leave it, and keep what we remember about it
+
     auto Done = Values.find(Value);
     const float Normal = (Done != Values.end() && Done->second.second == *Value) ? Done->second.first : *Value;
-    float Target = GWideSpread ? Normal / kAccuracyKept : Normal;
 
-    // "Shotgun_Standard" is the pump shotgun. Halved whether the server's setting is on or off.
+    const bool bSniper = std::string(RowName.c_str()).find("Sniper") != std::string::npos;
+    float Wider = 1.f / kHipAccuracyKept;
+    if (GWideSpread && !bSniper)
+        Wider /= kAccuracyKept;
+    // "Shotgun_Standard" is the pump shotgun.
     if (std::string(RowName.c_str()).find("Shotgun_Standard") != std::string::npos)
-        Target /= kPumpAccuracyKept;
+        Wider /= kPumpAccuracyKept;
 
-    if (*Value != Target)
+    auto Write = [&](float* Field, float Stock, float Target)
     {
-        *Value = Target;
-        Changed++;
-        GSpreadWritten++;
+        if (*Field != Target)
+        {
+            *Field = Target;
+            Changed++;
+            GSpreadWritten++;
+        }
+        Values[Field] = { Stock, Target };
+    };
+
+    Write(Value, Normal, Normal * Wider);
+
+    if (AimOffset != (uint32)-1 && AimOffset <= 0x1000)
+    {
+        float* Aim = (float*)(Row + AimOffset);
+        if (*Aim > 0.f)
+        {
+            auto AimDone = Values.find(Aim);
+            const float AimNormal = (AimDone != Values.end() && AimDone->second.second == *Aim) ? AimDone->second.first : *Aim;
+            Write(Aim, AimNormal, AimNormal / Wider);
+        }
     }
-    Values[Value] = { Normal, Target };
 }
 
 // One broken weapon must not stop all the others.
@@ -1852,7 +1874,7 @@ static void ApplyWeaponSpread()
     if (Changed || (LastState != (int)GWideSpread && !Values.empty()))
     {
         LastState = (int)GWideSpread;
-        TellServer(std::wstring(L"non-sniper accuracy ") + (GWideSpread ? L"lowered by 65%" : L"back to normal") + L" (" +
+        TellServer(std::wstring(L"hip-fire accuracy halved, aiming normal, extra 65% on non-snipers ") + (GWideSpread ? L"on" : L"off") + L" (" +
             std::to_wstring(Changed) + L" values changed).");
     }
 }
@@ -2108,6 +2130,67 @@ static void RarityColorsTick(ULONGLONG Now)
                 Color[3] = 1.f;
             }
         }
+    }
+}
+
+// ---- 1.6 feel: grey Med Kit and Shield Potion, slower SMG reload ----
+static void Gameplay16Tick(ULONGLONG Now)
+{
+    static ULONGLONG LastScan = 0;
+    if ((LastScan && Now - LastScan < 3000) || !TakeScanTurn(Now))
+        return;
+    LastScan = Now;
+
+    static std::set<const float*> Slowed;
+    static auto Struct = FindStruct("FortRangedWeaponStats");
+    const uint32 DamageAt = Struct ? Struct->GetOffset("DmgPB") : (uint32)-1;
+    const uint32 ReloadAt = Struct ? Struct->GetOffset("ReloadTime") : (uint32)-1;
+
+    const UObject* Bandage = nullptr;
+    std::vector<const UObject*> Recolour;
+
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+
+        const std::wstring Name = WideObjectName((const UObject*)Object);
+        if (Name == L"Athena_Bandage")
+            Bandage = (const UObject*)Object;
+        else if (Name == L"Athena_Medkit" || Name == L"Athena_Shields")
+            Recolour.push_back((const UObject*)Object);
+        else if (Name.find(L"RangedWeapons") != std::wstring::npos && DamageAt <= 0x1000 && ReloadAt <= 0x1000)
+        {
+            const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+            if (Class != L"DataTable" && Class != L"CompositeDataTable")
+                continue;
+
+            auto& Rows = *(TMap<FName, uint8*>*)(__int64(Object) + 0x30);
+            Rows.Search([&](FName& Key, uint8* Row)
+            {
+                if (!Row || std::string(Key.ToString().c_str()).find("AutoHeavy") == std::string::npos)
+                    return false;
+
+                // Only the plain SMG does 12 or 13 damage; the tactical one is left alone.
+                const float Damage = *(float*)(Row + DamageAt);
+                float* Reload = (float*)(Row + ReloadAt);
+                if ((Damage == 12.f || Damage == 13.f) && Slowed.insert(Reload).second)
+                    *Reload /= 0.85f;
+                return false;
+            });
+        }
+    }
+
+    // Before 1.8 these had the same grey rarity as bandages.
+    const int32 From = Bandage ? ReflectedOffset(Bandage, "Rarity") : -1;
+    if (From < 0)
+        return;
+    for (const UObject* Item : Recolour)
+    {
+        const int32 To = ReflectedOffset(Item, "Rarity");
+        if (To >= 0)
+            GetFromOffset<uint8>(Item, (uint32)To) = GetFromOffset<uint8>(Bandage, (uint32)From);
     }
 }
 
@@ -2690,7 +2773,7 @@ static void LongHealthBarsTick()
     }
 }
 
-// The top-left panel: your account ID and name in Burbank Big, with your teammates' names underneath, instead of
+// The top-left panel: your name in Burbank Big, with your teammates' names underneath, instead of
 // the dots and the health and shield bars.
 struct FPanelPart
 {
@@ -2703,46 +2786,66 @@ struct FPanelPart
 static std::vector<FPanelPart> GPanelHidden;
 static FPanelPart GPanelName;
 
-// The ID is the longest readable run in the player's replicated net ID (ANSI or wide characters).
-static std::wstring AccountIdOf(const UObject* PlayerState)
+// Puts the name where real 1.6 has it: the text box's top-left corner at (18, 35) on a 1920x1080 screen.
+// Where the HUD lays the box out isn't known, so this measures where it is and moves it by the difference.
+static void PlaceName(UObject* TextBlock)
 {
-    static auto Struct = FindStruct("UniqueNetIdRepl");
-    const int32 Id = ReflectedOffset(PlayerState, "UniqueId");
-    const uint32 Field = Struct ? Struct->GetOffset("ReplicationBytes") : (uint32)-1;
-    if (Id < 0 || Field == (uint32)-1)
-        return std::wstring();
+    static const UObject* Placed = nullptr;
+    static float By[2] = { -36.f, -20.f };
 
-    auto& Bytes = *(TArray<uint8>*)((uint8*)PlayerState + Id + Field);
-    const int Count = Bytes.Num();
-    if (Count <= 0 || Count > 4096)
-        return std::wstring();
+    auto Move = TextBlock->GetFunction("SetRenderTranslation");
+    if (!Move)
+        return;
 
-    const uint8* Data = (const uint8*)Bytes.GetData();
-    std::wstring Best, Run;
-    auto Take = [&](int Char)
+    if (TextBlock != Placed)
     {
-        if (Char > 32 && Char < 127)
-            Run += (wchar_t)Char;
-        else
-            Run.clear();
-        if (Run.size() > Best.size())
-            Best = Run;
-    };
-
-    for (int i = 0; i < Count; i++)
-        Take(Data[i]);
-    for (int Start = 0; Start < 2; Start++)
-    {
-        Run.clear();
-        for (int i = Start; i + 1 < Count; i += 2)
-            Take(Data[i] | (Data[i + 1] << 8));
+        Placed = TextBlock;
+        By[0] = -36.f;
+        By[1] = -20.f;
+        TextBlock->ProcessEvent((UFunction*)Move, By);
+        return;   // measure it next time, once it has been drawn there
     }
 
-    const size_t Colon = Best.find_last_of(L':');
-    if (Colon != std::wstring::npos)
-        Best = Best.substr(Colon + 1);
+    static auto Class = (UClass*)TUObjectArray::FindObject("SlateBlueprintLibrary", 0x20);
+    UObject* Library = Class ? (UObject*)Class->GetDefaultObj() : nullptr;
+    auto ToScreen = Library ? Library->GetFunction("LocalToViewport") : nullptr;
+    auto Geometry = TextBlock->GetFunction("GetCachedGeometry");
+    if (!ToScreen || !Geometry)
+        return;
 
-    return Best.size() >= 8 ? Best : std::wstring();
+    const uint32 Result = Geometry->GetOffset("ReturnValue");
+    const uint32 Context = ToScreen->GetOffset("WorldContextObject");
+    const uint32 Input = ToScreen->GetOffset("Geometry");
+    const uint32 Pixel = ToScreen->GetOffset("PixelPosition");
+    const uint32 View = ToScreen->GetOffset("ViewportPosition");
+    const int32 Size = Geometry->GetPropertiesSize() - (int32)Result;
+    if (Result > 0x100 || Context > 0x100 || Input > 0x100 || Pixel > 0x100 || View > 0x100 || Size <= 0 || Size > 0x80)
+        return;
+
+    alignas(16) uint8 Found[0x200] = {};
+    alignas(16) uint8 Ask[0x200] = {};
+    TextBlock->ProcessEvent((UFunction*)Geometry, Found);
+    *(UObject**)(Ask + Context) = TextBlock;
+    memcpy(Ask + Input, Found + Result, Size);   // LocalCoordinate stays (0, 0): the top-left corner
+    Library->ProcessEvent((UFunction*)ToScreen, Ask);
+
+    const float* At = (const float*)(Ask + Pixel);
+    const float* InView = (const float*)(Ask + View);
+    if (At[0] == 0.f && At[1] == 0.f)
+        return;   // not drawn yet
+
+    // Screen pixels per HUD unit: 1 at 1920x1080.
+    float Scale = InView[1] > 1.f ? At[1] / InView[1] : 1.f;
+    if (!(Scale > 0.25f && Scale < 4.f))
+        Scale = 1.f;
+
+    const float Off[2] = { 18.f - At[0] / Scale, 35.f - At[1] / Scale };
+    if (fabsf(Off[0]) < 1.f && fabsf(Off[1]) < 1.f)
+        return;
+
+    for (int i = 0; i < 2; i++)
+        By[i] = (std::max)(-2000.f, (std::min)(2000.f, By[i] + Off[i] * 0.5f));
+    TextBlock->ProcessEvent((UFunction*)Move, By);
 }
 
 static void SetBurbankFont(UObject* TextBlock)
@@ -2801,32 +2904,20 @@ static void SetBurbankFont(UObject* TextBlock)
             TextBlock->ProcessEvent((UFunction*)SetShadow, Clear);
         }
 
-    // Moves the block up towards the ID, by the amount picked in the F3 menu.
-    if (auto Move = TextBlock->GetFunction("SetRenderTranslation"))
-    {
-        float By[2] = { -36.f, -20.f - GameOptions::NameLifts[GameOptions::NameUp] };   // into the top-left corner
-        TextBlock->ProcessEvent((UFunction*)Move, By);
-    }
+    PlaceName(TextBlock);
 
     // Called every tick, so leave it alone while it is still right.
     memcpy(Params, (uint8*)TextBlock + Offset, Size);
 
-    // The size to scale from is whatever the HUD last set, never our own bigger one.
-    static const UObject* SizedBlock = nullptr;
-    static int32 BaseSize = 0, SetSize = 0;
+    // The size that matches "Player" in the 1920x1080 screenshots.
+    constexpr int32 kNameSize = 20;
     const uint32 SizeOffset = Info->GetOffset("Size");
     bool bSizeRight = true;
     if (SizeOffset != (uint32)-1)
     {
         int32& FontSize = *(int32*)(Params + SizeOffset);
-        if (TextBlock != SizedBlock || FontSize != SetSize)
-        {
-            SizedBlock = TextBlock;
-            BaseSize = FontSize;
-        }
-        const int32 Wanted = (int32)(BaseSize * GameOptions::NameScales[GameOptions::NameSize] + 0.5f);
-        bSizeRight = FontSize == Wanted;
-        FontSize = SetSize = Wanted;
+        bSizeRight = FontSize == kNameSize;
+        FontSize = kNameSize;
     }
 
     if (bSizeRight && *(UObject**)(Params + FontObject) == Burbank && *(int32*)(Params + OutlineSettings + OutlineSize) == 0)
@@ -2960,8 +3051,7 @@ static void NamePanelTick(ULONGLONG Now)
     if (!GPanelName.Alive())
         return;
 
-    const std::wstring Id = AccountIdOf(PlayerState);
-    const std::wstring Lines = (Id.empty() ? Name : Id + L"\n" + Name) + TeammateNames(PlayerState);
+    const std::wstring Lines = Name + TeammateNames(PlayerState);
     if (Lines != Wanted)
     {
         Wanted = Lines;
@@ -3330,6 +3420,7 @@ static void GameThreadTick()
         RunStep(11, L"PotatoTick", PotatoTick, Now);
         RunStep(12, L"ScarFireRateTick", ScarFireRateTick, Now);
         RunStep(13, L"MapTextureTick", MapTextureTick, Now);
+        RunStep(14, L"Gameplay16Tick", Gameplay16Tick, Now);
         GTickStage = 6;
     }
 

@@ -6,5 +6,6 @@ namespace MapServer
     int Hits();        // how many times the map picture has been sent
     int IconHits();    // how many times the players-left icon has been sent
     int RarityHits(int Rarity);   // 0 common to 4 legendary
+    int CompassHits(); // how many times the compass tabs have been sent
     int ArrowHits();   // how many times the map arrow has been sent
 }

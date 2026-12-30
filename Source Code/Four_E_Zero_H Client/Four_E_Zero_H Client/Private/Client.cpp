@@ -1731,7 +1731,7 @@ static bool GPerfectAim = false;                // spread is zeroed for a steady
 
 // What happened, shown on the first line of the F3 HUD list.
 static int GSpreadGuns = 0, GSpreadWritten = 0, GSpreadBad = 0;
-static int GStepFaults[17] = {};
+static int GStepFaults[18] = {};
 static int GMapFunction = 0, GMapLoaded = 0, GMapMaterials = 0;   // for the F3 list
 
 // A gun's link to its row in a stats table.
@@ -3176,7 +3176,7 @@ static void RunStep(int Index, const wchar_t* Name, void (*Step)(ULONGLONG), ULO
 
     // A step that keeps crashing rests for 30 seconds and is then tried again, so that a few crashes
     // (while a map is loading, say) do not switch an option off until the game is restarted.
-    static ULONGLONG RestUntil[17] = {};
+    static ULONGLONG RestUntil[18] = {};
     if (Now < RestUntil[Index] || !StepFaulted(Step, Now))
         return;
     if (Faults[Index] >= 2)
@@ -3447,10 +3447,23 @@ struct FIconDownload
 static FIconDownload GPlayersIcon{ L"FourEZeroH_players.png", MapServer::IconHits };
 static FIconDownload GArrowIcon{ L"FourEZeroH_arrow.png", MapServer::ArrowHits };
 
+static FIconDownload GRarityPictures[5] = {
+    { L"FourEZeroH_rarity0.png", [] { return MapServer::RarityHits(0); } },
+    { L"FourEZeroH_rarity1.png", [] { return MapServer::RarityHits(1); } },
+    { L"FourEZeroH_rarity2.png", [] { return MapServer::RarityHits(2); } },
+    { L"FourEZeroH_rarity3.png", [] { return MapServer::RarityHits(3); } },
+    { L"FourEZeroH_rarity4.png", [] { return MapServer::RarityHits(4); } },
+};
+
 static bool IconOnItsWay()
 {
+    for (const auto& Picture : GRarityPictures)
+        if (Picture.AskedAt)
+            return true;
     return GPlayersIcon.AskedAt || GArrowIcon.AskedAt;
 }
+
+static bool IconOnItsWay();
 
 // Moves a download along. True once the picture is there.
 static bool FetchIcon(FIconDownload& Icon, ULONGLONG Now)
@@ -3460,7 +3473,7 @@ static bool FetchIcon(FIconDownload& Icon, ULONGLONG Now)
 
     if (!Icon.AskedAt)
     {
-        if (Icon.Attempts >= 3 || GMapAskedAt || GPlayersIcon.AskedAt || GArrowIcon.AskedAt)
+        if (Icon.Attempts >= 3 || GMapAskedAt || IconOnItsWay())
             return false;
 
         const int Port = MapServer::Start();
@@ -3597,6 +3610,245 @@ static void MapArrowTick(ULONGLONG Now)
         *(UObject**)(__int64(Pawn) + Offset + Resource) = GArrowIcon.Picture;
 }
 
+// ---- left-to-right rarity backgrounds on the hotbar ----
+// The card draws its own background, so two layers go on top of it: our gradient, then the weapon's icon.
+// Each item's card material holds both its icon and its rarity colour.
+struct FSlotLayers
+{
+    UObject* Overlay = nullptr;
+    UObject* Back = nullptr;
+    UObject* Front = nullptr;
+    int32 BackIndex = -1, FrontIndex = -1;
+};
+
+static bool StillThere(const UObject* Object, int32 Index)
+{
+    auto Item = Object ? TUObjectArray::GetItemByIndex(Index) : nullptr;
+    return Item && Item->Object == Object;
+}
+
+static int RarityOfColor(const float* C)
+{
+    const float High = (std::max)(C[0], (std::max)(C[1], C[2]));
+    const float Low = (std::min)(C[0], (std::min)(C[1], C[2]));
+    if (High <= 0.f || (High - Low) / High < 0.4f)
+        return 0;
+    float Hue = High == C[0] ? (C[1] - C[2]) / (High - Low)
+        : High == C[1] ? 2.f + (C[2] - C[0]) / (High - Low)
+        : 4.f + (C[0] - C[1]) / (High - Low);
+    Hue *= 60.f;
+    if (Hue < 0.f)
+        Hue += 360.f;
+    return (Hue < 65.f || Hue > 330.f) ? 4 : Hue < 170.f ? 1 : Hue < 250.f ? 2 : 3;
+}
+
+static void SetShown(UObject* Widget, bool bShown)
+{
+    if (auto Function = Widget->GetFunction("SetVisibility"))
+    {
+        uint8 State = bShown ? 3 : 1;   // shown but not clickable, or collapsed
+        Widget->ProcessEvent((UFunction*)Function, &State);
+    }
+}
+
+// A new picture widget on top of everything already in the overlay.
+static UObject* AddLayer(UObject* Overlay, float Inset)
+{
+    static auto ImageClass = (UClass*)FindClass("Image");
+    auto Add = Overlay->GetFunction("AddChildToOverlay");
+    if (!ImageClass || !Add)
+        return nullptr;
+
+    UObject* Image = (UObject*)UGameplayStatics::SpawnObject(ImageClass, (UObject*)Overlay->Outer);
+    if (!Image)
+        return nullptr;
+
+    struct
+    {
+        UObject* Content;
+        UObject* Slot;
+    } Params{ Image, nullptr };
+    Overlay->ProcessEvent((UFunction*)Add, &Params);
+    if (!Params.Slot)
+        return nullptr;
+
+    uint8 Fill = 0;
+    if (auto Function = Params.Slot->GetFunction("SetHorizontalAlignment"))
+        Params.Slot->ProcessEvent((UFunction*)Function, &Fill);
+    if (auto Function = Params.Slot->GetFunction("SetVerticalAlignment"))
+        Params.Slot->ProcessEvent((UFunction*)Function, &Fill);
+    if (auto Function = Params.Slot->GetFunction("SetPadding"))
+    {
+        float Margin[4] = { Inset, Inset, Inset, Inset };
+        Params.Slot->ProcessEvent((UFunction*)Function, Margin);
+    }
+    SetShown(Image, false);
+    return Image;
+}
+
+static void SetPicture(UObject* Image, const char* FunctionName, UObject* Texture)
+{
+    static auto Brush = FindStruct("SlateBrush");
+    const uint32 Resource = Brush ? Brush->GetOffset("ResourceObject") : (uint32)-1;
+    const int32 Offset = ReflectedOffset(Image, "Brush");
+    if (Resource != (uint32)-1 && Offset >= 0 && GetFromOffset<UObject*>(Image, (uint32)Offset + Resource) == Texture)
+        return;
+
+    if (auto Function = Image->GetFunction(FunctionName))
+    {
+        struct
+        {
+            UObject* Texture;
+            bool bMatchSize;
+        } Set{ Texture, false };
+        Image->ProcessEvent((UFunction*)Function, &Set);
+    }
+}
+
+static void HotbarGradientTick(ULONGLONG Now)
+{
+    static ULONGLONG LastRun = 0;
+    static FSlotLayers Layers[6];
+
+    if (Now - LastRun < 500 || !LocalController() || !TakeScanTurn(Now))
+        return;
+    LastRun = Now;
+
+    bool bReady = true;
+    for (auto& Picture : GRarityPictures)
+        if (!FetchIcon(Picture, Now))
+        {
+            bReady = false;
+            break;
+        }
+    if (!bReady)
+        return;
+
+    // Which item is in which slot.
+    auto Controller = LocalController();
+    const UObject* Bars = ObjectProperty((const UObject*)Controller, "QuickBars");
+    auto Bar = FindStruct("QuickBar");
+    auto Slot = FindStruct("QuickBarSlot");
+    auto Entry = FindStruct("FortItemEntry");
+    if (!Bars || !Bar || !Slot || !Entry)
+        return;
+    const int32 PrimaryOffset = ReflectedOffset(Bars, "PrimaryQuickBar");
+    const uint32 SlotsOffset = Bar->GetOffset("Slots"), ItemsOffset = Slot->GetOffset("Items");
+    const uint32 GuidOffset = Entry->GetOffset("ItemGuid");
+    const int32 SlotSize = Slot->GetPropertiesSize();
+    if (PrimaryOffset < 0 || SlotsOffset == (uint32)-1 || ItemsOffset == (uint32)-1 || GuidOffset == (uint32)-1)
+        return;
+
+    const uint8* SlotArray = (const uint8*)Bars + PrimaryOffset + SlotsOffset;
+    const uint8* SlotData = *(const uint8* const*)SlotArray;
+    const int32 SlotCount = *(const int32*)(SlotArray + 8);
+
+    UObject* Overlays[6] = {};
+    std::vector<const UObject*> Items, Materials;
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || Object->IsDefaultObject())
+            continue;
+
+        const std::wstring& Name = WideObjectName((const UObject*)Object);
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
+        if (Class == L"FortWorldItem")
+            Items.push_back(Object);
+        else if (Class == L"MaterialInstanceDynamic" && Name.rfind(L"ItemCardBackgroundMID_", 0) == 0)
+            Materials.push_back(Object);
+        else if (Name == L"Overlay_Content")
+        {
+            int Number = -1;
+            bool bPrimary = false, bLive = false;
+            for (auto Outer = (const UObject*)Object->Outer; Outer; Outer = (const UObject*)Outer->Outer)
+            {
+                const std::wstring& OuterName = WideObjectName(Outer);
+                if (OuterName.size() == 13 && OuterName.rfind(L"QuickbarSlot", 0) == 0)
+                    Number = OuterName[12] - L'1';
+                bPrimary |= OuterName == L"QuickbarPrimary";
+                bLive |= OuterName.find(L"FortGameInstance") != std::wstring::npos;
+            }
+            if (bPrimary && bLive && Number >= 0 && Number < 6)
+                Overlays[Number] = Object;
+        }
+    }
+
+    for (int n = 0; n < 6; n++)
+    {
+        auto& Layer = Layers[n];
+        UObject* Overlay = Overlays[n];
+        if (!Overlay)
+            continue;
+
+        if (Layer.Overlay != Overlay || !StillThere(Layer.Back, Layer.BackIndex) || !StillThere(Layer.Front, Layer.FrontIndex))
+        {
+            Layer = {};
+            Layer.Back = AddLayer(Overlay, 3.f);    // a little inside, so the slot's edge still shows
+            Layer.Front = Layer.Back ? AddLayer(Overlay, 6.f) : nullptr;
+            if (!Layer.Front)
+                continue;
+            Layer.Overlay = Overlay;
+            Layer.BackIndex = Layer.Back->Index;
+            Layer.FrontIndex = Layer.Front->Index;
+        }
+
+        // Slot -> item id -> item -> its card material.
+        UObject* Icon = nullptr;
+        int Rarity = -1;
+        if (SlotData && n < SlotCount)
+        {
+            const uint8* Ids = SlotData + n * SlotSize + ItemsOffset;
+            const uint8* Id = *(const uint8* const*)Ids;
+            if (Id && *(const int32*)(Ids + 8) > 0)
+                for (auto Item : Items)
+                {
+                    const int32 EntryOffset = ReflectedOffset(Item, "ItemEntry");
+                    if (EntryOffset < 0 || memcmp((const uint8*)Item + EntryOffset + GuidOffset, Id, 16) != 0)
+                        continue;
+
+                    const std::wstring Tag = L"_" + WideObjectName(Item) + L"_";
+                    for (auto Material : Materials)
+                    {
+                        if (WideObjectName(Material).find(Tag) == std::wstring::npos)
+                            continue;
+
+                        const int32 Textures = ReflectedOffset(Material, "TextureParameterValues");
+                        const int32 Vectors = ReflectedOffset(Material, "VectorParameterValues");
+                        if (Textures < 0 || Vectors < 0)
+                            continue;
+
+                        uint8* Data = *(uint8**)((const uint8*)Material + Textures);
+                        int32 Num = *(const int32*)((const uint8*)Material + Textures + 8);
+                        for (int p = 0; Data && p < Num && p < 64; p++)
+                            if (std::string(((FName*)(Data + p * 0x20))->ToString().c_str()) == "Icon")
+                                Icon = *(UObject**)(Data + p * 0x20 + 8);
+
+                        Data = *(uint8**)((const uint8*)Material + Vectors);
+                        Num = *(const int32*)((const uint8*)Material + Vectors + 8);
+                        for (int p = 0; Data && p < Num && p < 64; p++)
+                            if (std::string(((FName*)(Data + p * 0x28))->ToString().c_str()) == "Rarity 1")
+                                Rarity = RarityOfColor((const float*)(Data + p * 0x28 + 8));
+
+                        if (Icon && Rarity >= 0)
+                            break;
+                    }
+                    break;
+                }
+        }
+
+        // Without both, the game's own card is left showing.
+        const bool bShow = Icon && Rarity >= 0;
+        if (bShow)
+        {
+            SetPicture(Layer.Back, "SetBrushFromTextureDynamic", GRarityPictures[Rarity].Picture);
+            SetPicture(Layer.Front, "SetBrushFromTexture", Icon);
+        }
+        SetShown(Layer.Back, bShow);
+        SetShown(Layer.Front, bShow);
+    }
+}
+
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
@@ -3654,6 +3906,7 @@ static void GameThreadTick()
         RunStep(14, L"Gameplay16Tick", Gameplay16Tick, Now);
         RunStep(15, L"PlayerIconTick", PlayerIconTick, Now);
         RunStep(16, L"MapArrowTick", MapArrowTick, Now);
+        RunStep(17, L"HotbarGradientTick", HotbarGradientTick, Now);
         GTickStage = 6;
     }
 

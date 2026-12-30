@@ -336,7 +336,7 @@ namespace GameOptions
             SendMessageW(Buttons, CB_ADDSTRING, 0, (LPARAM)EditButtonNames[i]);
         SendMessageW(Buttons, CB_SETCURSEL, EditButton, 0);
 
-        Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 298, 28, 6);
+        Add(L"BUTTON", L"List all UI on screen", BS_PUSHBUTTON, 298, 28, 6);
         Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 334, 28, 8);
 
         Add(L"STATIC", L"Top-left name size", 0, 372, 18, 0);

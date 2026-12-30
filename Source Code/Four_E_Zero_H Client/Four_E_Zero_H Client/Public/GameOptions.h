@@ -19,6 +19,12 @@ namespace GameOptions
     inline std::atomic<int> EditHoldMs{ 0 };
     inline std::atomic<bool> bBuilderPro{ false };
     inline std::atomic<bool> bAutoMaterial{ false };
+    inline std::atomic<int> NameSize{ 0 };           // index into NameScales
+    inline std::atomic<int> NameUp{ 0 };             // index into NameLifts
+    inline constexpr float NameScales[] = { 1.5f, 2.f, 2.5f, 1.f };
+    inline constexpr const wchar_t* NameScaleNames[] = { L"Big (1.5x)", L"Bigger (2x)", L"Huge (2.5x)", L"Normal" };
+    inline constexpr float NameLifts[] = { 0.f, 20.f, 40.f, 60.f, 80.f, 100.f, 130.f, 160.f };
+    inline constexpr const wchar_t* NameLiftNames[] = { L"Not moved", L"Up 20", L"Up 40", L"Up 60", L"Up 80", L"Up 100", L"Up 130", L"Up 160" };
     inline std::atomic<bool> bTurboBuild{ false };   // also toggled by F7
     inline std::atomic<int> EditButton{ 0 };         // index into EditButtons
     inline HWND Menu = nullptr;
@@ -152,6 +158,9 @@ namespace GameOptions
         EditHoldMs = Read(L"EditHoldMs");
         bBuilderPro = Read(L"BuilderPro") != 0;
         bAutoMaterial = Read(L"AutoMaterial") != 0;
+        const int SizePick = Read(L"NameSize"), UpPick = Read(L"NameUp");
+        NameSize = (SizePick >= 0 && SizePick < 4) ? SizePick : 0;
+        NameUp = (UpPick >= 0 && UpPick < 8) ? UpPick : 0;
         bTurboBuild = Read(L"TurboBuild") != 0;
         const int Button = Read(L"EditButton");
         EditButton = (Button >= 0 && Button < EditButtonCount) ? Button : 0;
@@ -171,6 +180,8 @@ namespace GameOptions
         Write(L"BuilderPro", bBuilderPro);
         Write(L"EditButton", EditButton);
         Write(L"AutoMaterial", bAutoMaterial);
+        Write(L"NameSize", NameSize);
+        Write(L"NameUp", NameUp);
         Write(L"TurboBuild", bTurboBuild);
     }
 
@@ -242,6 +253,12 @@ namespace GameOptions
             else if (Id == 6) RunHudDump();
             else if (Id == 8) RunAimDump();
             else if (Id == 9) bAutoMaterial = Checked();
+            else if ((Id == 11 || Id == 12) && HIWORD(WParam) == CBN_SELCHANGE)
+            {
+                const int Picked = (int)SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
+                if (Picked >= 0)
+                    (Id == 11 ? NameSize : NameUp) = Picked;
+            }
             else if (Id == 10) bTurboBuild = Checked();
             else if (Id == 7 && HIWORD(WParam) == CBN_SELCHANGE)
             {
@@ -278,7 +295,7 @@ namespace GameOptions
         RegisterClassW(&Class);
 
         Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F3)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 428, nullptr, nullptr, Class.hInstance, nullptr);
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 200, 300, 540, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -311,6 +328,18 @@ namespace GameOptions
 
         Add(L"BUTTON", L"List health/shield HUD parts", BS_PUSHBUTTON, 298, 28, 6);
         Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 334, 28, 8);
+
+        Add(L"STATIC", L"Top-left name size", 0, 372, 18, 0);
+        HWND Sizes = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 392, 160, 11);
+        for (const wchar_t* Item : NameScaleNames)
+            SendMessageW(Sizes, CB_ADDSTRING, 0, (LPARAM)Item);
+        SendMessageW(Sizes, CB_SETCURSEL, NameSize, 0);
+
+        Add(L"STATIC", L"Top-left name height", 0, 428, 18, 0);
+        HWND Lifts = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 448, 220, 12);
+        for (const wchar_t* Item : NameLiftNames)
+            SendMessageW(Lifts, CB_ADDSTRING, 0, (LPARAM)Item);
+        SendMessageW(Lifts, CB_SETCURSEL, NameUp, 0);
 
         HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 208, 160, 4);
         int Selected = 0;

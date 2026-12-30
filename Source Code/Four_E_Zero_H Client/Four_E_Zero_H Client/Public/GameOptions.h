@@ -69,6 +69,12 @@ namespace GameOptions
     inline std::atomic<ULONGLONG> TapUntil{ 0 };     // a short edit-button press is handed back to the game
     inline std::atomic<WORD> TapButton{ 0 };
 
+    // Which device the player touched last. Any keyboard or mouse input switches the game out of
+    // controller mode, so none may be sent while this is true.
+    inline std::atomic<bool> bOnPad{ false };
+    inline std::atomic<bool> bPadSprint{ false };          // hold L3 for the player
+    inline std::atomic<ULONGLONG> PadClickUntil{ 0 };      // pull the right trigger for the player
+
     // The game's XInputGetState, once hooked.
     using FGetPad = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
     inline FGetPad GetPadOG = nullptr;
@@ -109,6 +115,12 @@ namespace GameOptions
 
         if (GetTickCount64() < TapUntil)
             Game.wButtons |= TapButton;
+
+        if (bPadSprint)
+            Game.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
+
+        if (GetTickCount64() < PadClickUntil)
+            Game.bRightTrigger = 255;
 
         return Result;
     }
@@ -189,31 +201,59 @@ namespace GameOptions
         Write(L"Potato", Potato);
     }
 
-    // Sprinting is done by holding Left Shift for the player.
+    // Stick drift stays under these, so a resting controller does not count as being used.
+    inline bool PadTouched(const XINPUT_GAMEPAD& Pad)
+    {
+        auto Pushed = [](SHORT Axis) { return Axis > 12000 || Axis < -12000; };
+        return Pad.wButtons || Pad.bLeftTrigger > 40 || Pad.bRightTrigger > 40 || Pushed(Pad.sThumbLX) ||
+            Pushed(Pad.sThumbLY) || Pushed(Pad.sThumbRX) || Pushed(Pad.sThumbRY);
+    }
+
+    inline bool KeyboardOrMouseTouched()
+    {
+        for (const int Key : std::initializer_list<int>{ 'W', 'A', 'S', 'D', 'Q', 'E', 'F', 'G', 'R', 'Z', 'X', 'C', 'V', '1', '2', '3', '4', '5',
+                         VK_SPACE, VK_LBUTTON, VK_RBUTTON })
+            if (GetAsyncKeyState(Key) & 0x8000)
+                return true;
+        return false;
+    }
+
+    // Sprinting: a keyboard player gets Left Shift held, a controller player gets L3 held.
     inline void SprintTick()
     {
         static bool bHolding = false;
-        bool bWant = false;
+        bool bWantKey = false, bWantPad = false;
 
         if (GameIsForeground())
         {
-            if (bSprintByDefault && (GetAsyncKeyState('W') & 0x8000))
-                bWant = true;
-
             XINPUT_STATE Pad{};
-            if (bAutoRun && ReadPad(Pad) && Pad.Gamepad.sThumbLY > 24000)
-                bWant = true;
+            const bool bPad = ReadPad(Pad);
+
+            if (bPad && PadTouched(Pad.Gamepad))
+                bOnPad = true;
+            else if (KeyboardOrMouseTouched())
+                bOnPad = false;
+
+            if (!bOnPad && bSprintByDefault && (GetAsyncKeyState('W') & 0x8000))
+                bWantKey = true;
+
+            // Let go while aiming or firing, so that L3 is pressed again afterwards.
+            if (bOnPad && bAutoRun && bPad && Pad.Gamepad.sThumbLY > 24000 &&
+                Pad.Gamepad.bLeftTrigger <= 40 && Pad.Gamepad.bRightTrigger <= 40)
+                bWantPad = true;
         }
 
-        if (bWant == bHolding)
+        bPadSprint = bWantPad;
+
+        if (bWantKey == bHolding)
             return;
 
         INPUT Input{};
         Input.type = INPUT_KEYBOARD;
         Input.ki.wScan = 0x2A; // Left Shift
-        Input.ki.dwFlags = KEYEVENTF_SCANCODE | (bWant ? 0 : KEYEVENTF_KEYUP);
+        Input.ki.dwFlags = KEYEVENTF_SCANCODE | (bWantKey ? 0 : KEYEVENTF_KEYUP);
         SendInput(1, &Input, sizeof(Input));
-        bHolding = bWant;
+        bHolding = bWantKey;
     }
 
     inline void ShowMenu(bool bShow)

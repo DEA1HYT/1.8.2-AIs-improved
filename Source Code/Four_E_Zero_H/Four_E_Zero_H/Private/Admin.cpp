@@ -97,6 +97,65 @@ namespace
         }
     }
 
+    // 1.6 damage: undoes the 1.8 SMG buff and the 50% semi-auto sniper buff that came after 1.6.
+    void Use16Damage()
+    {
+        static std::set<const float*> Done;
+        static ULONGLONG NextLook = 0;
+
+        const ULONGLONG Now = GetTickCount64();
+        if (Now < NextLook)
+            return;
+        NextLook = Now + 3000;   // the tables load late
+
+        auto Struct = FindStruct("FortRangedWeaponStats");
+        if (!Struct)
+            return;
+        const uint32 DamageAt = Struct->GetOffset("DmgPB");
+        if (DamageAt == (uint32)-1 || DamageAt > 0x1000)
+            return;
+
+        int Changed = 0;
+        for (int i = 0; i < TUObjectArray::Num(); i++)
+        {
+            auto Object = TUObjectArray::GetObjectByIndex(i);
+            if (!Object || !Object->Class)
+                continue;
+
+            const std::string Class = Object->Class->Name.ToString().c_str();
+            if (Class != "DataTable" && Class != "CompositeDataTable")
+                continue;
+            if (std::string(Object->Name.ToString().c_str()).find("RangedWeapons") == std::string::npos)
+                continue;
+
+            auto& Rows = *(TMap<FName, uint8*>*)(__int64(Object) + 0x30);
+            Rows.Search([&](FName& Key, uint8* Row)
+            {
+                if (!Row)
+                    return false;
+
+                const std::string Name = Key.ToString().c_str();
+                float* Damage = (float*)(Row + DamageAt);
+                if (Done.count(Damage))
+                    return false;
+
+                if (Name.find("AutoHeavy") != std::string::npos && (*Damage == 12.f || *Damage == 13.f))
+                    *Damage -= 1.f;
+                else if (Name.find("Sniper_Standard") != std::string::npos && *Damage > 0.f)
+                    *Damage /= 1.5f;
+                else
+                    return false;
+
+                Done.insert(Damage);
+                Changed++;
+                return false;   // keep going through every row
+            });
+        }
+
+        if (Changed)
+            BotAI::Note(("[1.6] damage changed on " + std::to_string(Changed) + " weapon rows.").c_str());
+    }
+
     std::mutex Lock;
     std::vector<std::function<void()>> Queue;
     Admin::FSnapshot Latest;
@@ -357,6 +416,7 @@ namespace Admin
             Job();
 
         TuneSlurpJuice();
+        Use16Damage();
 
         static ULONGLONG NextRefresh = 0;
         const ULONGLONG Now = GetTickCount64();

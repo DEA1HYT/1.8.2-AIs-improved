@@ -1866,13 +1866,13 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
 
     // Aiming is the game's own accuracy. From the hip every gun is 50% less accurate.
     const float Aim = 1.f;
-    const float Hip = Aim / kHipAccuracyKept;
+    const float Hip = GWideSpread ? Aim / kHipAccuracyKept : Aim;   // the "1.6 gun accuracy" switch
 
     const FGunSpread Spread{ Value, Normal * Hip, Normal * Aim };
     GGunSpread[Gun] = Spread;
 
-    // AimAccuracyTick may have just written the aim number; that one is not a change to undo here.
-    if (*Value != Spread.Hip && *Value != Spread.Aim)
+    // AimAccuracyTick puts the held gun back on its aim number straight after, if you are aiming.
+    if (*Value != Spread.Hip)
     {
         *Value = Spread.Hip;
         Changed++;
@@ -1935,7 +1935,8 @@ static void ApplyWeaponSpread()
     if (Changed || (LastState != (int)GWideSpread && !Values.empty()))
     {
         LastState = (int)GWideSpread;
-        TellServer(std::wstring(L"hip-fire accuracy halved, aiming normal (") + std::to_wstring(Changed) + L" values changed).");
+        TellServer(std::wstring(GWideSpread ? L"hip-fire accuracy halved" : L"hip-fire accuracy normal") + L", aiming normal (" +
+            std::to_wstring(Changed) + L" values changed).");
     }
 }
 

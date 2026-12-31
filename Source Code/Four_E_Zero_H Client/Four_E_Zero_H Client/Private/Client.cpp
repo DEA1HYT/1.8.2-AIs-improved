@@ -462,7 +462,7 @@ static int GMaterialPick = -1;   // chosen with D-pad left when the game did not
 // The same piece in the chosen material, or in the next one that can be paid for.
 static UClass* MaterialFor(AFortPlayerControllerAthena* Controller, UClass* Class)
 {
-    const std::wstring Name = WideObjectName((const UObject*)Class);
+    const std::wstring& Name = WideObjectName((const UObject*)Class);
     const int Current = MaterialOf(Name);
     if (Current < 0)
         return Class;
@@ -536,7 +536,7 @@ static void TurboBuildTick(ULONGLONG Now)
     if (!GTurbo.HoldStart)
         GTurbo.HoldStart = Now;
 
-    if (Now - GTurbo.HoldStart < 150 || Now - GTurbo.LastSend < 60)
+    if (Now - GTurbo.HoldStart < 30 || Now - GTurbo.LastSend < 15)
         return;
 
     auto Controller = LocalController();
@@ -582,7 +582,7 @@ static void TurboBuildTick(ULONGLONG Now)
     const bool bSameSpot = GTurbo.LastClass == (const void*)Class && GTurbo.bLastMirrored == bMirrored &&
                            memcmp(GTurbo.LastLoc, Loc, sizeof(Loc)) == 0 && memcmp(GTurbo.LastRot, Rot, sizeof(Rot)) == 0;
 
-    if (bSameSpot && Now - GTurbo.LastSend < 400)
+    if (bSameSpot && Now - GTurbo.LastSend < 100)
         return;
 
     SendPlacement(Controller, Class, Loc, Rot, bMirrored);
@@ -970,6 +970,71 @@ static bool TakeScanTurn(ULONGLONG Now)
     return true;
 }
 
+// ---- an index of live objects by class ----
+// Walking every object in the game in one go, many times over, made every player hitch every few seconds.
+// Instead a few thousand are filed by class each tick, and the regular jobs only visit the classes they need.
+using FObjectPtr = decltype(TUObjectArray::GetObjectByIndex(0));
+static std::vector<std::pair<FObjectPtr, const UClass*>> GSlots;              // what was last seen at each index
+static std::unordered_map<const UClass*, std::unordered_set<int>> GByClass;
+
+static void IndexObjectsStep()
+{
+    static int Next = 0;
+    const int Total = TUObjectArray::Num();
+    if (Total <= 0)
+        return;
+    if ((int)GSlots.size() < Total)
+        GSlots.resize(Total, { nullptr, nullptr });
+
+    for (int n = 0; n < 6000 && n < Total; n++, Next++)
+    {
+        if (Next >= Total)
+            Next = 0;
+
+        FObjectPtr Object = TUObjectArray::GetObjectByIndex(Next);
+        const UClass* Class = Object ? (const UClass*)Object->Class : nullptr;
+        auto& Slot = GSlots[Next];
+        if (Slot.first == Object && Slot.second == Class)
+            continue;
+
+        if (Slot.second)
+            GByClass[Slot.second].erase(Next);
+        Slot = { Object, Class };
+        if (Class)
+            GByClass[Class].insert(Next);
+    }
+}
+
+// True if the class, or a class it comes from, has this in its name.
+static bool ClassHas(const UClass* Class, const wchar_t* Part)
+{
+    for (const UStruct* At = Class; At; At = At->GetSuper())
+        if (WideObjectName((const UObject*)At).find(Part) != std::wstring::npos)
+            return true;
+    return false;
+}
+
+static std::vector<FObjectPtr> ObjectsWhere(bool (*Wanted)(const UClass*))
+{
+    std::vector<FObjectPtr> Found;
+    for (auto& Bucket : GByClass)
+    {
+        // Ask about the class only through a live object, as an unloaded class can't be read.
+        bool bAsked = false;
+        for (int Index : Bucket.second)
+        {
+            FObjectPtr Object = TUObjectArray::GetObjectByIndex(Index);
+            if (!Object || Object != GSlots[Index].first || (const UClass*)Object->Class != Bucket.first)
+                continue;   // gone since it was filed
+            if (!bAsked && !Wanted(Bucket.first))
+                break;
+            bAsked = true;
+            Found.push_back(Object);
+        }
+    }
+    return Found;
+}
+
 static std::wstring GliderMeshOnScreen(const UObject* Pawn, const char* ComponentName, const char* MeshName, bool* bShowing)
 {
     const int32 Offset = ReflectedOffset(Pawn, ComponentName);
@@ -1040,9 +1105,9 @@ static void ReportGliders(ULONGLONG Now)
 
     bool bAnyOpen = false;
 
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Filed : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Pawn"); }))
     {
-        auto Item = TUObjectArray::GetItemByIndex(i);
+        auto Item = TUObjectArray::GetItemByIndex(Filed->Index);
         if (!Item || !Item->Object || (Item->Flags & (0x20000000 | 0x10000000)))
             continue;
 
@@ -1167,7 +1232,7 @@ static void ApplySniperSpread(bool bNoSpread)
             if (!Object || !Object->Class)
                 continue;
 
-            const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+            const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
             if (Class != L"DataTable" && Class != L"CompositeDataTable")
                 continue;
 
@@ -1361,7 +1426,7 @@ static void RemoveEditAimAssist()
             if (!LooksLikeAimAssist(Name))
                 continue;
 
-            const std::wstring Kind = WideObjectName((const UObject*)Object->Class);
+            const std::wstring& Kind = WideObjectName((const UObject*)Object->Class);
             if (Kind != L"FloatProperty" && Kind != L"BoolProperty")
                 continue;
 
@@ -1377,12 +1442,18 @@ static void RemoveEditAimAssist()
     if (Found.empty())
         return;
 
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    // This runs on every edit, so only visit objects of the classes that own one of these settings.
+    auto Owns = [](const UClass* Class)
     {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
-        if (!Object || !Object->Class)
-            continue;
+        for (const UStruct* At = Class; At; At = At->GetSuper())
+            for (const auto& Entry : Found)
+                if (At == Entry.Owner)
+                    return true;
+        return false;
+    };
 
+    for (FObjectPtr Object : ObjectsWhere(Owns))
+    {
         for (const auto& Entry : Found)
         {
             if (!((const UObject*)Object)->IsA(Entry.Owner))
@@ -1857,9 +1928,9 @@ static void ApplyWeaponSpread()
     int Changed = 0;
     GSpreadGuns = 0;
 
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"ItemDefinition"); }))
     {
-        auto Object = (const UObject*)TUObjectArray::GetObjectByIndex(i);
+        auto Object = (const UObject*)Item;
         if (!Object || !Object->Class)
             continue;
 
@@ -1926,11 +1997,28 @@ static void RenameWeaponsTick(ULONGLONG Now)
         { L"Pistol",                 L"Semi-Auto Handgun" },
     };
 
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"ItemDefinition"); }))
     {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
+        auto Object = Item;
         if (!Object || !Object->Class)
             continue;
+
+        const std::wstring& Asset = WideObjectName((const UObject*)Object);
+        const wchar_t* Jolly = Asset == L"Athena_Bandage" ? L"Candy Cane Wraps"
+            : Asset == L"Athena_Medkit" ? L"Christmas Present"
+            : Asset == L"Athena_Shields" ? L"Snow Globe" : nullptr;
+        if (Jolly)
+        {
+            int32 At = ReflectedOffset((const UObject*)Object, "DisplayName");
+            if (At < 0)
+                At = ReflectedOffset((const UObject*)Object, "ItemName");
+            if (At >= 0 && TextToWide(GetFromOffset<FText>((const UObject*)Object, (uint32)At)) != Jolly)
+            {
+                FText NewText = MakeText(Jolly);
+                memcpy((void*)&GetFromOffset<FText>((const UObject*)Object, (uint32)At), (const void*)&NewText, sizeof(FText));
+            }
+            continue;
+        }
 
         auto Known = WeaponClass.find(Object->Class);
         if (Known == WeaponClass.end())
@@ -1988,13 +2076,13 @@ static void SlowScarFireRate()
 
     int Changed = 0;
 
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"DataTable"); }))
     {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
+        auto Object = Item;
         if (!Object || !Object->Class)
             continue;
 
-        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
         if (Class != L"DataTable" && Class != L"CompositeDataTable")
             continue;
 
@@ -2080,9 +2168,9 @@ static void RarityColorsTick(ULONGLONG Now)
 
     constexpr int kEntries = 10, kEntrySize = 0x80;
 
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"FortRarityData"); }))
     {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
+        auto Object = Item;
         if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"FortRarityData")
             continue;
 
@@ -2138,7 +2226,7 @@ static void RarityColorsTick(ULONGLONG Now)
 static void Gameplay16Tick(ULONGLONG Now)
 {
     static ULONGLONG LastScan = 0;
-    if ((LastScan && Now - LastScan < 3000) || !TakeScanTurn(Now))
+    if ((LastScan && Now - LastScan < 15000) || !TakeScanTurn(Now))
         return;
     LastScan = Now;
 
@@ -2150,20 +2238,20 @@ static void Gameplay16Tick(ULONGLONG Now)
     const UObject* Bandage = nullptr;
     std::vector<const UObject*> Recolour;
 
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"DataTable") || ClassHas(C, L"ItemDefinition"); }))
     {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
+        auto Object = Item;
         if (!Object || !Object->Class)
             continue;
 
-        const std::wstring Name = WideObjectName((const UObject*)Object);
+        const std::wstring& Name = WideObjectName((const UObject*)Object);
         if (Name == L"Athena_Bandage")
             Bandage = (const UObject*)Object;
         else if (Name == L"Athena_Medkit" || Name == L"Athena_Shields")
             Recolour.push_back((const UObject*)Object);
         else if (Name.find(L"RangedWeapons") != std::wstring::npos && DamageAt <= 0x1000 && ReloadAt <= 0x1000)
         {
-            const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+            const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
             if (Class != L"DataTable" && Class != L"CompositeDataTable")
                 continue;
 
@@ -2297,7 +2385,7 @@ static void DumpCardMaterials(std::wofstream& Out)
         if (!Object || !Object->Class)
             continue;
 
-        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
         if (Class == L"Font")
             Out << L"FONT " << WideObjectName(Object) << L"\n";
 
@@ -2328,7 +2416,7 @@ static void DumpCardMaterials(std::wofstream& Out)
         const int32 ParentOffset = ReflectedOffset((const UObject*)Object, "Parent");
         const UObject* Parent = ParentOffset < 0 ? nullptr : GetFromOffset<UObject*>((const UObject*)Object, (uint32)ParentOffset);
 
-        const std::wstring Name = WideObjectName((const UObject*)Object);
+        const std::wstring& Name = WideObjectName((const UObject*)Object);
         const std::wstring ParentName = Parent ? WideObjectName(Parent) : L"";
         // Every material made while the game runs, as any of them may be the rarity background.
         if (Class != L"MaterialInstanceDynamic" && (Name + ParentName).find(L"Card") == std::wstring::npos)
@@ -2386,7 +2474,7 @@ static void DumpMaterialPictures(std::wofstream& Out)
         if (!Object || !Object->Class)
             continue;
 
-        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
         const bool bBorder = Class == L"Border" || Class == L"CommonBorder";
         if (!bBorder && Class != L"Image" && Class != L"CommonImage")
             continue;
@@ -2427,7 +2515,7 @@ static void DumpCardUsers(std::wofstream& Out)
         if (!Object || !Object->Class)
             continue;
 
-        const std::wstring Name = WideObjectName((const UObject*)Object);
+        const std::wstring& Name = WideObjectName((const UObject*)Object);
         if (Name.rfind(L"ItemCardBackgroundMID", 0) == 0)
             Cards[(const UObject*)Object] = Name;
         else if (Object->Outer && WideObjectName((const UObject*)Object->Class) == L"ObjectProperty")
@@ -2473,7 +2561,7 @@ static void DumpCardUsers(std::wofstream& Out)
                     GetFromOffset<UObject*>(Object, GetFromOffset<uint32>(Property, Offsets::Offset_Internal)));
         }
 
-        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
         const bool bBorder = Class.find(L"Border") != std::wstring::npos;
         if (Resource == (uint32)-1 || (!bBorder && Class.find(L"Image") == std::wstring::npos))
             continue;
@@ -2773,16 +2861,16 @@ static float ImageWidth(const UObject* Widget)
 // SizeBoxHighlight inside each bar; hiding the box hides whatever it draws.
 static void RemoveBarTips()
 {
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"SizeBox"); }))
     {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
+        auto Object = Item;
         if (!Object || !Object->Class || WideObjectName(Object) != L"SizeBoxHighlight")
             continue;
 
         bool bBar = false, bLocal = false;
         for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
         {
-            const std::wstring Name = WideObjectName((const UObject*)Outer);
+            const std::wstring& Name = WideObjectName((const UObject*)Outer);
             bBar |= Name == L"HitPointBarHealth" || Name == L"HitPointBarShield";
             bLocal |= Name == L"LocalPlayerHitPointInfo";
         }
@@ -2810,9 +2898,9 @@ static void LongHealthBarsTick()
     static std::map<const UObject*, float> Applied;
     static const UClass* SizeBoxClass = nullptr;
 
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"SizeBox"); }))
     {
-        auto Object = TUObjectArray::GetObjectByIndex(i);
+        auto Object = Item;
         if (!Object || !Object->Class)
             continue;
 
@@ -2829,7 +2917,7 @@ static void LongHealthBarsTick()
         bool bBar = false, bLocal = false;
         for (auto Outer = Object->Outer; Outer; Outer = Outer->Outer)
         {
-            const std::wstring Name = WideObjectName((const UObject*)Outer);
+            const std::wstring& Name = WideObjectName((const UObject*)Outer);
             if (Name == L"HitPointBarHealth" || Name == L"HitPointBarShield")
                 bBar = true;
             bLocal |= Name == L"LocalPlayerHitPointInfo";
@@ -2941,9 +3029,9 @@ static void SetBurbankFont(UObject* TextBlock)
     if (!Burbank && (!LastSearch || Now - LastSearch >= 2000) && TakeScanTurn(Now))
     {
         LastSearch = Now;
-        for (int i = 0; i < TUObjectArray::Num(); i++)
+        for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Font"); }))
         {
-            auto Object = TUObjectArray::GetObjectByIndex(i);
+            auto Object = Item;
             if (!Object || !Object->Class || WideObjectName((const UObject*)Object->Class) != L"Font")
                 continue;
 
@@ -3060,13 +3148,13 @@ static void FindNamePanel(const std::wstring& Name)
     const UObject* Panel = nullptr;
     FPanelPart Text;
 
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Image") || ClassHas(C, L"ProgressBar") || ClassHas(C, L"TextBlock"); }))
     {
-        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        auto Object = (UObject*)Item;
         if (!Object || !Object->Class)
             continue;
 
-        const std::wstring Class = WideObjectName((const UObject*)Object->Class);
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
         const bool bPicture = Class == L"Image" || Class == L"ProgressBar";
         const bool bText = Class.find(L"TextBlock") != std::wstring::npos;
         if (!bPicture && !bText)
@@ -3076,7 +3164,7 @@ static void FindNamePanel(const std::wstring& Name)
         bool bLive = false;
         for (auto Outer = (const UObject*)Object->Outer; Outer; Outer = (const UObject*)Outer->Outer)
         {
-            const std::wstring OuterName = WideObjectName(Outer);
+            const std::wstring& OuterName = WideObjectName(Outer);
             if (!Entry && OuterName.rfind(L"AthenaTeamMemberInfo_C_", 0) == 0)
                 Entry = Outer;
             bLive |= OuterName.find(L"FortGameInstance") != std::wstring::npos;
@@ -3084,7 +3172,7 @@ static void FindNamePanel(const std::wstring& Name)
         if (!Entry || !bLive)
             continue;
 
-        Parts.push_back({ Entry, { bPicture, { Object, i } } });
+        Parts.push_back({ Entry, { bPicture, { Object, Object->Index } } });
         if (bPicture)
             continue;
 
@@ -3431,9 +3519,9 @@ static void MapTextureTick(ULONGLONG Now)
     const FName Usual(L"MapTexture");
 
     GMapMaterials = 0;
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Material"); }))
     {
-        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        auto Object = (UObject*)Item;
         if (!IsMapMaterial((const UObject*)Object))
             continue;
 
@@ -3578,9 +3666,9 @@ static void PlayerIconTick(ULONGLONG Now)
     UObject* Icon = GPlayersIcon.Picture;
 
     // Checked every time, as the HUD is rebuilt between matches and may put its own icon back.
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Image"); }))
     {
-        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        auto Object = (UObject*)Item;
         if (!Object || !Object->Class || WideObjectName((const UObject*)Object) != L"PlayersOrTeamsLeftImage")
             continue;
 
@@ -3969,9 +4057,9 @@ static void HotbarAmmoLayout(const std::vector<UObject*>& Materials)
     // The item cards are the widgets that draw one of the card materials.
     std::unordered_set<const UObject*> Cards, Wanted(Materials.begin(), Materials.end());
     std::vector<UObject*> Rows, Texts;
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"HorizontalBox") || ClassHas(C, L"TextBlock") || ClassHas(C, L"Image"); }))
     {
-        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        auto Object = (UObject*)Item;
         if (!Object || !Object->Class || Object->IsDefaultObject())
             continue;
         if (IsA(Object, L"HorizontalBox"))
@@ -4080,9 +4168,9 @@ static void HotbarGradientTick(ULONGLONG Now)
         return;
 
     std::vector<UObject*> Materials;
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Material") || ClassHas(C, L"GameInstance"); }))
     {
-        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        auto Object = (UObject*)Item;
         if (!Object || !Object->Class)
             continue;
         if ((const UObject*)Object->Class == MaterialClass)
@@ -4333,9 +4421,9 @@ static void CompassTick(ULONGLONG Now)
         const UObject* HealthText = nullptr;
         for (auto& Part : Row)
             Part.Set(nullptr);
-        for (int i = 0; i < TUObjectArray::Num(); i++)
+        for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Widget"); }))
         {
-            auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+            auto Object = (UObject*)Item;
             if (!Object || !Object->Class || !Object->IsA(WidgetClass) || Object->IsDefaultObject())
                 continue;
 
@@ -4438,7 +4526,7 @@ static void CompassTick(ULONGLONG Now)
 static void NocturnoTick(ULONGLONG Now)
 {
     static ULONGLONG LastRun = 0;
-    if (Now - LastRun < 1000 || !LocalController() || !TakeScanTurn(Now))
+    if (Now - LastRun < 5000 || !LocalController() || !TakeScanTurn(Now))
         return;
     LastRun = Now;
 
@@ -4452,6 +4540,7 @@ static void GameThreadTick()
     const ULONGLONG Now = GetTickCount64();
     GTickCount++;
     GTickStage = 0;
+    IndexObjectsStep();
 
     static ULONGLONG LastTurbo = 0, LastKillFeed = 0, LastStorm = 0, LastGliders = 0;
 

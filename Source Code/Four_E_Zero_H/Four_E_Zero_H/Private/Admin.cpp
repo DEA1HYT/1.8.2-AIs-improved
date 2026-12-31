@@ -25,7 +25,7 @@ namespace
         const ULONGLONG Now = GetTickCount64();
         if (Now < NextLook)
             return;
-        NextLook = Now + 2000;   // the effect loads with the item, so keep looking
+        NextLook = Now + 15000;   // the effect loads with the item, so keep looking
 
         auto Scalable = FindStruct("ScalableFloat");
         auto Modifier = FindStruct("GameplayModifierInfo");
@@ -106,10 +106,12 @@ namespace
         const ULONGLONG Now = GetTickCount64();
         if (Now < NextLook)
             return;
-        NextLook = Now + 3000;   // the tables load late
+        NextLook = Now + 10000;   // the tables load late
 
-        auto Struct = FindStruct("FortRangedWeaponStats");
-        if (!Struct)
+        static auto Struct = FindStruct("FortRangedWeaponStats");
+        static auto TableClass = FindClass("DataTable");
+        static auto CompositeClass = FindClass("CompositeDataTable");
+        if (!Struct || !TableClass)
             return;
         const uint32 DamageAt = Struct->GetOffset("DmgPB");
         if (DamageAt == (uint32)-1 || DamageAt > 0x1000)
@@ -119,11 +121,8 @@ namespace
         for (int i = 0; i < TUObjectArray::Num(); i++)
         {
             auto Object = TUObjectArray::GetObjectByIndex(i);
-            if (!Object || !Object->Class)
-                continue;
-
-            const std::string Class = Object->Class->Name.ToString().c_str();
-            if (Class != "DataTable" && Class != "CompositeDataTable")
+            // Compare class pointers: turning every object's name into text stalled the server.
+            if (!Object || !Object->Class || (Object->Class != TableClass && Object->Class != CompositeClass))
                 continue;
             if (std::string(Object->Name.ToString().c_str()).find("RangedWeapons") == std::string::npos)
                 continue;

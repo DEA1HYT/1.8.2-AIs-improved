@@ -29,7 +29,7 @@ namespace Nocturno
             return nullptr;
 
         uint8* Found = nullptr;
-        auto& Rows = *(SDK::TMap<SDK::FName, uint8*>*)((uint8*)Handle.Table + 0x30);
+        auto& Rows = *(UC::TMap<SDK::FName, uint8*>*)((uint8*)Handle.Table + 0x30);
         Rows.Search([&](SDK::FName& Key, uint8* Row)
         {
             if (Key.ComparisonIndex != Handle.Row.ComparisonIndex || Key.Number != Handle.Row.Number)

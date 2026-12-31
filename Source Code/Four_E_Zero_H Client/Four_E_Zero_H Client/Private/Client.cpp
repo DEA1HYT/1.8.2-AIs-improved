@@ -1794,9 +1794,7 @@ static void BuildExtrasTick(ULONGLONG Now)
     }
 }
 
-// ---- every gun except snipers is 65% less accurate, switched by the server's Misc tab ----
-static constexpr float kAccuracyKept = 0.35f;   // spread (and so the crosshair) is 1 / 0.35 = 2.86 times wider
-static constexpr float kPumpAccuracyKept = 0.5f;   // the pump shotgun on top of that: half as accurate again
+// ---- hip fire is 50% less accurate; aiming down sights is the game's own ----
 static constexpr float kHipAccuracyKept = 0.5f;    // every gun, snipers too, only when NOT aiming down sights
 static std::map<float*, float> GSpreadValues;   // every gun's spread values, with what to put back after a steady aim
 static bool GWideSpread = true;                 // the server's setting
@@ -1814,22 +1812,9 @@ struct FGunStatsLink
     FName RowName;
 };
 
-// How much wider the semi-auto shotgun's hip fire (and so its crosshair) is. A number in shotgun_spread.txt
-// on the desktop replaces it within a few seconds, so it can be tried without rebuilding.
-static float GSemiShotgunWider = 3.15f;
-static void ReadShotgunSpread()
-{
-    wchar_t Home[MAX_PATH] = {};
-    const DWORD Length = GetEnvironmentVariableW(L"USERPROFILE", Home, MAX_PATH);
-    if (!Length || Length >= MAX_PATH)
-        return;
-    std::ifstream File(std::wstring(Home) + L"\\Desktop\\shotgun_spread.txt");
-    float Chosen = 0.f;
-    if (File >> Chosen && Chosen >= 0.5f && Chosen <= 5.f)
-        GSemiShotgunWider = Chosen;
-}
-
-static std::map<const UObject*, float*> GSemiSpread;   // semi-auto shotgun -> its hip-fire Spread value
+// A gun's one Spread value, and what it should be from the hip and while aiming.
+struct FGunSpread { float* Value; float Hip; float Aim; };
+static std::map<const UObject*, FGunSpread> GGunSpread;
 
 // Widens one gun's spread, in the stats row that the gun itself points to.
 static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset, uint32 AimOffset,
@@ -1868,53 +1853,32 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
             Rate = 10.f;
     }
 
-    // Spread is the hip-fire value and SpreadDownsights multiplies it while aiming. So Spread is widened,
-    // and SpreadDownsights cancels only the hip-fire halving, so aiming keeps the other penalties and no more.
+    // The game multiplies Spread by SpreadDownsights while aiming. SpreadDownsights is left at the game's own
+    // value, and Spread itself is swapped between a hip and an aim number (see AimAccuracyTick). Shrinking
+    // SpreadDownsights to cancel a wider Spread made aiming far too accurate whenever Spread was not widened.
     float* Value = (float*)(Row + SpreadOffset);
     if (*Value <= 0.f)
-        return;   // zeroed by "100% sniper accuracy": leave it, and keep what we remember about it
+        return;   // zeroed by "100% sniper accuracy": leave it
 
-    auto Done = Values.find(Value);
-    const float Normal = (Done != Values.end() && Done->second.second == *Value) ? Done->second.first : *Value;
+    // The stock number is remembered once, so it can never be multiplied twice.
+    static std::map<float*, float> Stock;
+    const float Normal = Stock.emplace(Value, *Value).first->second;
 
-    const bool bSniper = std::string(RowName.c_str()).find("Sniper") != std::string::npos;
-    float Wider = 1.f / kHipAccuracyKept;
-    if (GWideSpread && !bSniper)
-        Wider /= kAccuracyKept;
-    // "Shotgun_Standard" is the pump shotgun.
-    if (std::string(RowName.c_str()).find("Shotgun_Standard") != std::string::npos)
-        Wider /= kPumpAccuracyKept;
-    const bool bSemiShotgun = std::string(RowName.c_str()).find("Shotgun_SemiAuto") != std::string::npos;
-    if (bSemiShotgun)
+    // Aiming is the game's own accuracy. From the hip every gun is 50% less accurate.
+    const float Aim = 1.f;
+    const float Hip = Aim / kHipAccuracyKept;
+
+    const FGunSpread Spread{ Value, Normal * Hip, Normal * Aim };
+    GGunSpread[Gun] = Spread;
+
+    // AimAccuracyTick may have just written the aim number; that one is not a change to undo here.
+    if (*Value != Spread.Hip && *Value != Spread.Aim)
     {
-        Wider *= GSemiShotgunWider;
-        GSemiSpread[Gun] = Value;
+        *Value = Spread.Hip;
+        Changed++;
+        GSpreadWritten++;
     }
-
-    auto Write = [&](float* Field, float Stock, float Target)
-    {
-        if (*Field != Target)
-        {
-            *Field = Target;
-            Changed++;
-            GSpreadWritten++;
-        }
-        Values[Field] = { Stock, Target };
-    };
-
-    Write(Value, Normal, Normal * Wider);
-
-    if (AimOffset != (uint32)-1 && AimOffset <= 0x1000)
-    {
-        float* Aim = (float*)(Row + AimOffset);
-        if (*Aim > 0.f)
-        {
-            auto AimDone = Values.find(Aim);
-            const float AimNormal = (AimDone != Values.end() && AimDone->second.second == *Aim) ? AimDone->second.first : *Aim;
-            // Aiming multiplies the hip value, so the shotgun's extra width is taken out again here.
-            Write(Aim, AimNormal, AimNormal * kHipAccuracyKept / (bSemiShotgun ? GSemiShotgunWider : 1.f));
-        }
-    }
+    Values[Value] = { Normal, Spread.Hip };
 }
 
 // One broken weapon must not stop all the others.
@@ -1952,7 +1916,6 @@ static void ApplyWeaponSpread()
 
     int Changed = 0;
     GSpreadGuns = 0;
-    ReadShotgunSpread();
 
     for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"ItemDefinition"); }))
     {
@@ -1972,8 +1935,7 @@ static void ApplyWeaponSpread()
     if (Changed || (LastState != (int)GWideSpread && !Values.empty()))
     {
         LastState = (int)GWideSpread;
-        TellServer(std::wstring(L"hip-fire accuracy halved, aiming unaffected by that, extra 65% on non-snipers ") + (GWideSpread ? L"on" : L"off") + L" (" +
-            std::to_wstring(Changed) + L" values changed).");
+        TellServer(std::wstring(L"hip-fire accuracy halved, aiming normal (") + std::to_wstring(Changed) + L" values changed).");
     }
 }
 
@@ -2429,14 +2391,16 @@ static void AimAccuracyTick(ULONGLONG Now)
 
     SetPerfectAim(bPerfect);
 
-    // The game only picks up a changed Spread when the gun is fired, so the semi-auto shotgun's
-    // resting spread (and crosshair) is raised here too.
-    const auto Semi = GSemiSpread.find(ObjectProperty(Weapon, "WeaponData"));
-    if (Semi != GSemiSpread.end() && !bAiming)
+    // Put the held gun's Spread on the hip or aim number, every tick. The game only picks up a changed
+    // Spread when the gun is fired, so the resting crosshair is raised here for the hip too.
+    const auto Held = GGunSpread.find(ObjectProperty(Weapon, "WeaponData"));
+    if (!bPerfect && Held != GGunSpread.end() && *Held->second.Value > 0.f)
     {
+        *Held->second.Value = bAiming ? Held->second.Aim : Held->second.Hip;
+
         const int32 LiveOffset = ReflectedOffset(Weapon, "CurrentReticleSpread");
-        if (LiveOffset >= 0 && GetFromOffset<float>(Weapon, (uint32)LiveOffset) < *Semi->second)
-            GetFromOffset<float>(Weapon, (uint32)LiveOffset) = *Semi->second;
+        if (!bAiming && LiveOffset >= 0 && GetFromOffset<float>(Weapon, (uint32)LiveOffset) < Held->second.Hip)
+            GetFromOffset<float>(Weapon, (uint32)LiveOffset) = Held->second.Hip;
     }
 }
 

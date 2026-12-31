@@ -44,6 +44,7 @@ uint64 FindEnterAircraft();
 // Only log lines that start with one of these tags are printed / written to BotAI_Log.txt.
 // Everything else stays silent. Add or remove tags to change what you see.
 static const char* kAllowedLogTags[] = {
+    "[NONE]",   // matches nothing: the list cannot be empty
     // "[SWING-FX]",
     // "[BUILDFIGHT]",
     // "[HITSOUND]",

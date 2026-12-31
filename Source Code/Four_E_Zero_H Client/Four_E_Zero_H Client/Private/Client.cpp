@@ -1816,7 +1816,7 @@ struct FGunStatsLink
 
 // How much wider the semi-auto shotgun's hip fire (and so its crosshair) is. A number in shotgun_spread.txt
 // on the desktop replaces it within a few seconds, so it can be tried without rebuilding.
-static float GSemiShotgunWider = 1.8f;
+static float GSemiShotgunWider = 3.15f;
 static void ReadShotgunSpread()
 {
     wchar_t Home[MAX_PATH] = {};

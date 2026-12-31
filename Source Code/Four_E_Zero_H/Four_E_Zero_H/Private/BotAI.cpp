@@ -44,8 +44,8 @@ uint64 FindEnterAircraft();
 // Only log lines that start with one of these tags are printed / written to BotAI_Log.txt.
 // Everything else stays silent. Add or remove tags to change what you see.
 static const char* kAllowedLogTags[] = {
-    "[SWING-FX]",
-    "[BUILDFIGHT]",
+    // "[SWING-FX]",
+    // "[BUILDFIGHT]",
     // "[HITSOUND]",
     // "[BREAK]",
     // "[CRACKS]",
@@ -4742,9 +4742,9 @@ namespace BotAI
         if (Countdown-- > 0)
             return;
 
-        Countdown = 15;
+        Countdown = 150;   // each try walks every object, so not too often
 
-        if (++Attempts > 240)
+        if (++Attempts > 24)
         {
             bDone = true;
             printf("[SafeZone] Never found the safe zone indicator class -- distant storm left as it is.\n");

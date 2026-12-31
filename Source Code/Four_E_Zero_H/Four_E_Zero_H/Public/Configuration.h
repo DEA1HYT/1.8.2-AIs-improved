@@ -79,7 +79,7 @@ struct FConfiguration
 
     static inline auto BotHuntPlayerRange = 24000.f;
 
-    static inline auto BotPlayerPreference = 0.35f;
+    static inline auto BotPlayerPreference = 0.85f;   // 1 = real players are no likelier a target than bots
 
     static inline auto bBotsFightEachOther = true;
 

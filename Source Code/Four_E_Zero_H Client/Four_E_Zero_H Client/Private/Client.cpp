@@ -2300,6 +2300,28 @@ static void DumpCardMaterials(std::wofstream& Out)
         const std::wstring Class = WideObjectName((const UObject*)Object->Class);
         if (Class == L"Font")
             Out << L"FONT " << WideObjectName(Object) << L"\n";
+
+        // The storm: which textures its material uses, and which storm textures are loaded.
+        const std::wstring& Own = WideObjectName((const UObject*)Object);
+        if (Class == L"Texture2D" && (Own.find(L"Shield") != std::wstring::npos ||
+            Own.find(L"Storm") != std::wstring::npos || Own.find(L"SafeZone") != std::wstring::npos))
+            Out << L"STORMTEXTURE " << Own << L"\n";
+        if (Class == L"Material" && (Own.find(L"SafeZone") != std::wstring::npos || Own.find(L"Storm") != std::wstring::npos))
+        {
+            Out << L"STORMMATERIAL " << Own << L"\n";
+            for (const char* Array : { "ExpressionTextureReferences", "ReferencedTextures" })
+            {
+                const int32 Offset = ReflectedOffset((const UObject*)Object, Array);
+                if (Offset < 0)
+                    continue;
+                const UObject* const* Data = *(const UObject* const**)(__int64(Object) + Offset);
+                const int32 Num = *(int32*)(__int64(Object) + Offset + 8);
+                for (int n = 0; Data && n < Num && n < 64; n++)
+                    if (Data[n])
+                        Out << L"    uses " << WideObjectName(Data[n]) << L"\n";
+            }
+            Out.flush();
+        }
         if (Class != L"MaterialInstanceDynamic" && Class != L"MaterialInstanceConstant")
             continue;
 
@@ -3754,6 +3776,27 @@ static bool PutParam(uint8* Params, UFunction* Function, const char* Name, const
     return true;
 }
 
+// Two numbers that can be tried without rebuilding: how big the card draws its picture, then how big the
+// weapon is inside it. Read once, from card_scale.txt on the desktop.
+static float GCardScale = 1.10f, GWeaponSize = 1.08f;
+static void ReadCardScale()
+{
+    static bool bRead = false;
+    if (bRead)
+        return;
+    bRead = true;
+    wchar_t Home[MAX_PATH] = {};
+    const DWORD Length = GetEnvironmentVariableW(L"USERPROFILE", Home, MAX_PATH);
+    if (!Length || Length >= MAX_PATH)
+        return;
+    std::ifstream File(std::wstring(Home) + L"\\Desktop\\card_scale.txt");
+    float Card = 0.f, Weapon = 0.f;
+    if (File >> Card && Card >= 0.5f && Card <= 1.6f)
+        GCardScale = Card;
+    if (File >> Weapon && Weapon >= 0.5f && Weapon <= 1.6f)
+        GWeaponSize = Weapon;
+}
+
 static UObject* PaintCard(UObject* World, UObject* Gradient, UObject* Icon)
 {
     static auto Class = (UClass*)TUObjectArray::FindObject("KismetRenderingLibrary", 0x20);
@@ -3792,11 +3835,15 @@ static UObject* PaintCard(UObject* World, UObject* Gradient, UObject* Icon)
     for (int Layer = 0; bPainted && Layer < 2; Layer++)
     {
         UObject* Texture = Layer == 0 ? Gradient : Icon;
-        const float Zero[2] = { 0.f, 0.f }, Full[2] = { (float)Side, (float)Side }, One[2] = { 1.f, 1.f };
+        const float Zero[2] = { 0.f, 0.f }, One[2] = { 1.f, 1.f };
+        // The gradient fills the picture; the weapon is grown (or shrunk) about its middle.
+        const float Drawn = (float)Side * (Layer == 0 ? 1.f : GWeaponSize);
+        const float Corner = ((float)Side - Drawn) / 2.f;
+        const float At[2] = { Corner, Corner }, Full[2] = { Drawn, Drawn };
         const float White[4] = { 1.f, 1.f, 1.f, 1.f };
         const uint8 Blend = Layer == 0 ? 0 : 2;   // gradient solid, weapon see-through around it
         alignas(16) uint8 Params[0x200] = {};
-        bPainted = PutParam(Params, Draw, "RenderTexture", &Texture, 8) && PutParam(Params, Draw, "ScreenPosition", Zero, 8) &&
+        bPainted = PutParam(Params, Draw, "RenderTexture", &Texture, 8) && PutParam(Params, Draw, "ScreenPosition", At, 8) &&
             PutParam(Params, Draw, "ScreenSize", Full, 8) && PutParam(Params, Draw, "CoordinatePosition", Zero, 8) &&
             PutParam(Params, Draw, "CoordinateSize", One, 8) && PutParam(Params, Draw, "RenderColor", White, 16) &&
             PutParam(Params, Draw, "BlendMode", &Blend, 1);
@@ -3826,6 +3873,7 @@ static void HotbarGradientTick(ULONGLONG Now)
     if (bFailed || Now - LastRun < 250 || !LocalController())
         return;
     LastRun = Now;
+    ReadCardScale();
 
     bool bReady = true;
     for (auto& Picture : GRarityPictures)
@@ -3900,6 +3948,16 @@ static void HotbarGradientTick(ULONGLONG Now)
         alignas(16) uint8 Params[0x200] = {};
         if (PutParam(Params, Set, "ParameterName", IconEntry, sizeof(FName)) && PutParam(Params, Set, "Value", &Picture, 8))
             Material->ProcessEvent(Set, Params);
+
+        // The card draws its picture a little narrow, leaving strips of the old background at the sides.
+        if (auto Scale = (UFunction*)Material->GetFunction("SetScalarParameterValue"))
+        {
+            const FName Parameter = FName(L"Icon-Scale");
+            alignas(16) uint8 Values[0x200] = {};
+            if (PutParam(Values, Scale, "ParameterName", &Parameter, sizeof(FName)) &&
+                PutParam(Values, Scale, "Value", &GCardScale, 4))
+                Material->ProcessEvent(Scale, Values);
+        }
     }
 }
 

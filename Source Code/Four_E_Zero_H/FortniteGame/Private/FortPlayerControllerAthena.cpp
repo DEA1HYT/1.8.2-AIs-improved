@@ -730,6 +730,8 @@ void AFortPlayerControllerAthena::ServerCreateBuildingActor(UObject* Context, FF
             return;
     }
 
+    BotAI::NoteBuildGrid(BuildingClass->GetDefaultObj(), BuildLoc);
+
     for (auto& RemoveBuilding : RemoveBuildings)
         RemoveBuilding->K2_DestroyActor();
     RemoveBuildings.Free();

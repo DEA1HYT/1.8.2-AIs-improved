@@ -3614,19 +3614,6 @@ static void MapArrowTick(ULONGLONG Now)
 }
 
 // ---- left-to-right rarity backgrounds on the hotbar ----
-// The card draws its own background, so two layers go on top of it: our gradient, then the weapon's icon.
-// Each item's card material holds both its icon and its rarity colour.
-struct FSlotLayers
-{
-    UObject* Overlay = nullptr;
-    UObject* Back = nullptr;
-    UObject* Front = nullptr;
-    int32 BackIndex = -1, FrontIndex = -1;
-    UObject* Ammo = nullptr;          // our own count: ours covers the one the card draws
-    const UObject* Item = nullptr;
-    int32 AmmoIndex = -1, ItemIndex = -1, Shown = -1;
-};
-
 static bool StillThere(const UObject* Object, int32 Index)
 {
     auto Item = Object ? TUObjectArray::GetItemByIndex(Index) : nullptr;
@@ -3711,82 +3698,7 @@ static void SetPicture(UObject* Image, const char* FunctionName, UObject* Textur
     }
 }
 
-// Our layers were added last, so they cover everything in the slot, including the ammo count.
-// This takes every other child except the card and our layers out, and adds it again on top.
-static void RaiseAboveLayers(UObject* Overlay, UObject* Back, UObject* Front)
-{
-    auto Count = Overlay->GetFunction("GetChildrenCount");
-    auto At = Overlay->GetFunction("GetChildAt");
-    auto Remove = Overlay->GetFunction("RemoveChild");
-    auto Add = Overlay->GetFunction("AddChildToOverlay");
-    if (!Count || !At || !Remove || !Add)
-        return;
-
-    int32 Number = 0;
-    Overlay->ProcessEvent((UFunction*)Count, &Number);
-
-    std::vector<UObject*> Others;
-    std::wstring Report = L"hotbar slot children:";
-    bool bCardFound = false;
-    for (int32 i = 0; i < Number; i++)
-    {
-        struct { int32 Index; UObject* Child; } Get{ i, nullptr };
-        Overlay->ProcessEvent((UFunction*)At, &Get);
-        if (!Get.Child || Get.Child == Back || Get.Child == Front)
-            continue;
-
-        const std::wstring& Class = WideObjectName((const UObject*)Get.Child->Class);
-        Report += L" " + Class + L":" + WideObjectName((const UObject*)Get.Child);
-        if (Class.find(L"ItemCard") != std::wstring::npos)
-            bCardFound = true;
-        else
-            Others.push_back(Get.Child);
-    }
-
-    static bool bReported = false;
-    if (!bReported)
-    {
-        bReported = true;
-        TellServer(Report);
-    }
-    // Without knowing which child is the card, moving things could put the card over our layers.
-    if (!bCardFound)
-        return;
-
-    for (UObject* Child : Others)
-    {
-        float Padding[4] = {};
-        uint8 Horizontal = 0, Vertical = 0;
-        const int32 SlotOffset = ReflectedOffset(Child, "Slot");
-        UObject* Old = SlotOffset >= 0 ? GetFromOffset<UObject*>(Child, (uint32)SlotOffset) : nullptr;
-        if (!Old)
-            continue;
-        const int32 P = ReflectedOffset(Old, "Padding");
-        const int32 H = ReflectedOffset(Old, "HorizontalAlignment");
-        const int32 V = ReflectedOffset(Old, "VerticalAlignment");
-        if (P < 0 || H < 0 || V < 0)
-            continue;
-        memcpy(Padding, (const uint8*)Old + P, sizeof(Padding));
-        Horizontal = *((const uint8*)Old + H);
-        Vertical = *((const uint8*)Old + V);
-
-        struct { UObject* Content; bool bRemoved; } Take{ Child, false };
-        Overlay->ProcessEvent((UFunction*)Remove, &Take);
-        struct { UObject* Content; UObject* Slot; } Put{ Child, nullptr };
-        Overlay->ProcessEvent((UFunction*)Add, &Put);
-        if (!Put.Slot)
-            continue;
-
-        if (auto Function = Put.Slot->GetFunction("SetPadding"))
-            Put.Slot->ProcessEvent((UFunction*)Function, Padding);
-        if (auto Function = Put.Slot->GetFunction("SetHorizontalAlignment"))
-            Put.Slot->ProcessEvent((UFunction*)Function, &Horizontal);
-        if (auto Function = Put.Slot->GetFunction("SetVerticalAlignment"))
-            Put.Slot->ProcessEvent((UFunction*)Function, &Vertical);
-    }
-}
-
-// The ammo count in the bottom right of a slot, in the health bar's font.
+// A text block in the bottom right of an overlay, in the health bar's font.
 static UObject* AddAmmoText(UObject* Overlay, const UObject* HealthText)
 {
     static auto TextClass = (UClass*)FindClass("TextBlock");
@@ -3830,67 +3742,90 @@ static UObject* AddAmmoText(UObject* Overlay, const UObject* HealthText)
     return Text;
 }
 
-// The number for an item: the stack size, or a gun's loaded ammo. -1 for none (the pickaxe).
-static int32 SlotNumber(const UObject* Item, const uint8* Id)
+// The game draws each item card's background and weapon with one material, then its ammo count and icon
+// on top. So the gradient and the weapon are painted into one picture and given to the material as its
+// icon: the old background is covered, and the game's own ammo display stays.
+static bool PutParam(uint8* Params, UFunction* Function, const char* Name, const void* Value, size_t Size)
 {
-    static auto Entry = FindStruct("FortItemEntry");
-    const int32 EntryOffset = ReflectedOffset(Item, "ItemEntry");
-    if (!Entry || EntryOffset < 0)
-        return -1;
-    const uint32 DefinitionOffset = Entry->GetOffset("ItemDefinition");
-    const uint32 CountOffset = Entry->GetOffset("Count");
-    const uint32 LoadedOffset = Entry->GetOffset("LoadedAmmo");
-    if (DefinitionOffset == (uint32)-1 || CountOffset == (uint32)-1 || LoadedOffset == (uint32)-1)
-        return -1;
-
-    const uint8* Data = (const uint8*)Item + EntryOffset;
-    const UObject* Definition = *(const UObject* const*)(Data + DefinitionOffset);
-    if (!Definition || WideObjectName((const UObject*)Definition->Class).find(L"Melee") != std::wstring::npos)
-        return -1;
-    const int32 Count = *(const int32*)(Data + CountOffset);
-    if (Count > 1)
-        return Count;
-
-    // The gun in your hands counts its shots itself.
-    auto Controller = LocalController();
-    const int32 PawnOffset = Controller ? ReflectedOffset((const UObject*)Controller, "Pawn") : -1;
-    const UObject* Pawn = PawnOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)PawnOffset) : nullptr;
-    const int32 WeaponOffset = Pawn ? ReflectedOffset(Pawn, "CurrentWeapon") : -1;
-    const UObject* Weapon = WeaponOffset >= 0 ? GetFromOffset<UObject*>(Pawn, (uint32)WeaponOffset) : nullptr;
-    const int32 GuidOffset = Weapon ? ReflectedOffset(Weapon, "ItemEntryGuid") : -1;
-    const int32 AmmoOffset = Weapon ? ReflectedOffset(Weapon, "AmmoCount") : -1;
-    if (GuidOffset >= 0 && AmmoOffset >= 0 && memcmp((const uint8*)Weapon + GuidOffset, Id, 16) == 0)
-        return GetFromOffset<int32>(Weapon, (uint32)AmmoOffset);
-
-    return *(const int32*)(Data + LoadedOffset);
+    const uint32 Offset = Function->GetOffset(Name);
+    if (Offset == (uint32)-1 || Offset + Size > 0x200)
+        return false;
+    memcpy(Params + Offset, Value, Size);
+    return true;
 }
 
-static void UpdateAmmo(FSlotLayers& Layer, const uint8* Id)
+static UObject* PaintCard(UObject* World, UObject* Gradient, UObject* Icon)
 {
-    if (!StillThere(Layer.Ammo, Layer.AmmoIndex))
-        return;
-    const int32 Number = StillThere(Layer.Item, Layer.ItemIndex) ? SlotNumber(Layer.Item, Id) : -1;
-    if (Number == Layer.Shown)
-        return;
-    Layer.Shown = Number;
-    if (Number >= 0)
+    static auto Class = (UClass*)TUObjectArray::FindObject("KismetRenderingLibrary", 0x20);
+    UObject* Library = Class ? (UObject*)Class->GetDefaultObj() : nullptr;
+    auto Create = Library ? (UFunction*)Library->GetFunction("CreateRenderTarget2D") : nullptr;
+    auto Begin = Library ? (UFunction*)Library->GetFunction("BeginDrawCanvasToRenderTarget") : nullptr;
+    auto End = Library ? (UFunction*)Library->GetFunction("EndDrawCanvasToRenderTarget") : nullptr;
+    auto Context = FindStruct("DrawToRenderTargetContext");
+    if (!Create || !Begin || !End || !Context)
+        return nullptr;
+
+    constexpr int32 Side = 256;
+    alignas(16) uint8 Make[0x200] = {};
+    if (!PutParam(Make, Create, "WorldContextObject", &World, 8) || !PutParam(Make, Create, "Width", &Side, 4) ||
+        !PutParam(Make, Create, "Height", &Side, 4))
+        return nullptr;
+    const uint8 Format = 5;   // 16 bit colour with alpha, where the game lets it be chosen
+    PutParam(Make, Create, "Format", &Format, 1);
+    Library->ProcessEvent(Create, Make);
+    const uint32 MadeAt = Create->GetOffset("ReturnValue");
+    UObject* Target = MadeAt < 0x100 ? *(UObject**)(Make + MadeAt) : nullptr;
+    if (!Target)
+        return nullptr;
+
+    alignas(16) uint8 Open[0x200] = {};
+    if (!PutParam(Open, Begin, "WorldContextObject", &World, 8) || !PutParam(Open, Begin, "TextureRenderTarget", &Target, 8))
+        return nullptr;
+    Library->ProcessEvent(Begin, Open);
+
+    const uint32 CanvasAt = Begin->GetOffset("Canvas"), ContextAt = Begin->GetOffset("Context");
+    const size_t ContextSize = (size_t)Context->GetPropertiesSize();
+    UObject* Canvas = CanvasAt < 0x100 ? *(UObject**)(Open + CanvasAt) : nullptr;
+    auto Draw = Canvas ? (UFunction*)Canvas->GetFunction("K2_DrawTexture") : nullptr;
+
+    bool bPainted = Draw != nullptr;
+    for (int Layer = 0; bPainted && Layer < 2; Layer++)
     {
-        FText Text = MakeText(std::to_wstring(Number));
-        if (auto Function = Layer.Ammo->GetFunction("SetText"))
-            Layer.Ammo->ProcessEvent((UFunction*)Function, &Text);
+        UObject* Texture = Layer == 0 ? Gradient : Icon;
+        const float Zero[2] = { 0.f, 0.f }, Full[2] = { (float)Side, (float)Side }, One[2] = { 1.f, 1.f };
+        const float White[4] = { 1.f, 1.f, 1.f, 1.f };
+        const uint8 Blend = Layer == 0 ? 0 : 2;   // gradient solid, weapon see-through around it
+        alignas(16) uint8 Params[0x200] = {};
+        bPainted = PutParam(Params, Draw, "RenderTexture", &Texture, 8) && PutParam(Params, Draw, "ScreenPosition", Zero, 8) &&
+            PutParam(Params, Draw, "ScreenSize", Full, 8) && PutParam(Params, Draw, "CoordinatePosition", Zero, 8) &&
+            PutParam(Params, Draw, "CoordinateSize", One, 8) && PutParam(Params, Draw, "RenderColor", White, 16) &&
+            PutParam(Params, Draw, "BlendMode", &Blend, 1);
+        if (bPainted)
+            Canvas->ProcessEvent(Draw, Params);
     }
-    SetShown(Layer.Ammo, Number >= 0);
+
+    // Always closed once opened.
+    alignas(16) uint8 Close[0x200] = {};
+    if (ContextAt < 0x100 && ContextSize <= 0x80 && PutParam(Close, End, "WorldContextObject", &World, 8) &&
+        PutParam(Close, End, "Context", Open + ContextAt, ContextSize))
+        Library->ProcessEvent(End, Close);
+    else
+        bPainted = false;
+
+    return bPainted ? Target : nullptr;
 }
 
 static void HotbarGradientTick(ULONGLONG Now)
 {
-    static ULONGLONG LastRun = 0, ChangedAt = 0;
-    static FSlotLayers Layers[6];
-    static uint8 LastIds[6][16] = {};
+    static ULONGLONG LastRun = 0;
+    static UObject* World = nullptr;   // the game instance: it outlives matches, so the pictures can too
+    static std::map<std::pair<const UObject*, int>, UObject*> Painted;
+    static std::unordered_set<const UObject*> Ours;
+    static bool bFailed = false;
 
-    // Runs every tick. The object scan further down only happens when needed.
-    if (!LocalController())
+    if (bFailed || Now - LastRun < 250 || !LocalController())
         return;
+    LastRun = Now;
 
     bool bReady = true;
     for (auto& Picture : GRarityPictures)
@@ -3899,221 +3834,72 @@ static void HotbarGradientTick(ULONGLONG Now)
             bReady = false;
             break;
         }
-    if (!bReady)
+    static const UObject* MaterialClass = (const UObject*)TUObjectArray::FindObject("MaterialInstanceDynamic", 0x20);
+    if (!bReady || !MaterialClass)
         return;
 
-    // Which item is in which slot.
-    auto Controller = LocalController();
-    const UObject* Bars = ObjectProperty((const UObject*)Controller, "QuickBars");
-    auto Bar = FindStruct("QuickBar");
-    auto Slot = FindStruct("QuickBarSlot");
-    auto Entry = FindStruct("FortItemEntry");
-    if (!Bars || !Bar || !Slot || !Entry)
-        return;
-    const int32 PrimaryOffset = ReflectedOffset(Bars, "PrimaryQuickBar");
-    const uint32 SlotsOffset = Bar->GetOffset("Slots"), ItemsOffset = Slot->GetOffset("Items");
-    const uint32 GuidOffset = Entry->GetOffset("ItemGuid");
-    const int32 SlotSize = Slot->GetPropertiesSize();
-    if (PrimaryOffset < 0 || SlotsOffset == (uint32)-1 || ItemsOffset == (uint32)-1 || GuidOffset == (uint32)-1)
-        return;
-
-    const uint8* SlotArray = (const uint8*)Bars + PrimaryOffset + SlotsOffset;
-    const uint8* SlotData = *(const uint8* const*)SlotArray;
-    const int32 SlotCount = *(const int32*)(SlotArray + 8);
-
-    // Has any slot changed? This is cheap, so it is checked every time.
-    bool bChanged = false;
-    for (int n = 0; n < 6; n++)
-    {
-        uint8 Current[16] = {};
-        if (SlotData && n < SlotCount)
-        {
-            const uint8* Ids = SlotData + n * SlotSize + ItemsOffset;
-            const uint8* Id = *(const uint8* const*)Ids;
-            if (Id && *(const int32*)(Ids + 8) > 0)
-                memcpy(Current, Id, 16);
-        }
-        if (memcmp(Current, LastIds[n], 16) == 0)
-            continue;
-
-        memcpy(LastIds[n], Current, 16);
-        bChanged = true;
-        // Take the old item's picture away at once.
-        if (StillThere(Layers[n].Back, Layers[n].BackIndex))
-            SetShown(Layers[n].Back, false);
-        if (StillThere(Layers[n].Front, Layers[n].FrontIndex))
-            SetShown(Layers[n].Front, false);
-        if (StillThere(Layers[n].Ammo, Layers[n].AmmoIndex))
-            SetShown(Layers[n].Ammo, false);
-        Layers[n].Item = nullptr;
-        Layers[n].Shown = -1;
-    }
-    if (bChanged)
-        ChangedAt = Now;
-
-    for (int n = 0; n < 6; n++)
-        if (Layers[n].Item)
-            UpdateAmmo(Layers[n], LastIds[n]);
-
-    // Scan at once on a change, often just after it (the new card may not exist yet), else now and then.
-    const ULONGLONG Wait = Now - ChangedAt < 600 ? 50 : 500;
-    if (!bChanged && Now - LastRun < Wait)
-        return;
-    LastRun = Now;
-
-    static const UObject* HealthText = nullptr;
-    static int32 HealthIndex = -1;
-    UObject* Overlays[6] = {};
-    std::vector<const UObject*> Items, Materials;
+    std::vector<UObject*> Materials;
     for (int i = 0; i < TUObjectArray::Num(); i++)
     {
         auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
-        if (!Object || !Object->Class || Object->IsDefaultObject())
+        if (!Object || !Object->Class)
             continue;
-
-        const std::wstring& Name = WideObjectName((const UObject*)Object);
-        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
-        if (Class == L"FortWorldItem")
-            Items.push_back(Object);
-        else if (Class == L"MaterialInstanceDynamic" && Name.rfind(L"ItemCardBackgroundMID_", 0) == 0)
-            Materials.push_back(Object);
-        else if (Name == L"TextCurrentStat")
+        if ((const UObject*)Object->Class == MaterialClass)
         {
-            bool bHealth = false, bLive = false;
-            for (auto Outer = (const UObject*)Object->Outer; Outer; Outer = (const UObject*)Outer->Outer)
-            {
-                bHealth |= WideObjectName(Outer) == L"HitPointBarHealth";
-                bLive |= WideObjectName(Outer).find(L"FortGameInstance") != std::wstring::npos;
-            }
-            if (bHealth && bLive)
-            {
-                HealthText = (const UObject*)Object;
-                HealthIndex = i;
-            }
+            if (WideObjectName((const UObject*)Object).rfind(L"ItemCardBackgroundMID_", 0) == 0)
+                Materials.push_back(Object);
         }
-        else if (Name == L"Overlay_Content")
-        {
-            int Number = -1;
-            bool bPrimary = false, bLive = false;
-            for (auto Outer = (const UObject*)Object->Outer; Outer; Outer = (const UObject*)Outer->Outer)
-            {
-                const std::wstring& OuterName = WideObjectName(Outer);
-                if (OuterName.size() == 13 && OuterName.rfind(L"QuickbarSlot", 0) == 0)
-                    Number = OuterName[12] - L'1';
-                bPrimary |= OuterName == L"QuickbarPrimary";
-                bLive |= OuterName.find(L"FortGameInstance") != std::wstring::npos;
-            }
-            if (bPrimary && bLive && Number >= 0 && Number < 6)
-                Overlays[Number] = Object;
-        }
+        else if (!World && !Object->IsDefaultObject() &&
+            WideObjectName((const UObject*)Object).rfind(L"FortGameInstance_", 0) == 0)
+            World = Object;
     }
+    if (!World)
+        return;
 
-    for (int n = 0; n < 6; n++)
+    for (UObject* Material : Materials)
     {
-        auto& Layer = Layers[n];
-        UObject* Overlay = Overlays[n];
-        if (!Overlay)
+        const int32 Textures = ReflectedOffset(Material, "TextureParameterValues");
+        const int32 Vectors = ReflectedOffset(Material, "VectorParameterValues");
+        auto Set = (UFunction*)Material->GetFunction("SetTextureParameterValue");
+        if (Textures < 0 || Vectors < 0 || !Set)
             continue;
 
-        if (Layer.Overlay != Overlay || !StillThere(Layer.Back, Layer.BackIndex) || !StillThere(Layer.Front, Layer.FrontIndex))
-        {
-            Layer = {};
-            Layer.Back = AddLayer(Overlay, 3.f);    // a little inside, so the slot's edge still shows
-            Layer.Front = Layer.Back ? AddLayer(Overlay, 3.f) : nullptr;
-            if (!Layer.Front)
-                continue;
-            RaiseAboveLayers(Overlay, Layer.Back, Layer.Front);
-            Layer.Overlay = Overlay;
-            Layer.BackIndex = Layer.Back->Index;
-            Layer.FrontIndex = Layer.Front->Index;
-        }
+        uint8* Data = *(uint8**)((const uint8*)Material + Textures);
+        int32 Num = *(const int32*)((const uint8*)Material + Textures + 8);
+        uint8* IconEntry = nullptr;
+        for (int p = 0; Data && p < Num && p < 64; p++)
+            if (std::string(((FName*)(Data + p * 0x20))->ToString().c_str()) == "Icon")
+                IconEntry = Data + p * 0x20;
+        UObject* Icon = IconEntry ? *(UObject**)(IconEntry + 8) : nullptr;
+        if (!Icon || Ours.count(Icon))   // nothing to show, or already done
+            continue;
 
-        // Slot -> item id -> item -> its card material.
-        UObject* Icon = nullptr;
         int Rarity = -1;
-        if (SlotData && n < SlotCount)
+        Data = *(uint8**)((const uint8*)Material + Vectors);
+        Num = *(const int32*)((const uint8*)Material + Vectors + 8);
+        for (int p = 0; Data && p < Num && p < 64; p++)
+            if (std::string(((FName*)(Data + p * 0x28))->ToString().c_str()) == "Rarity 1")
+                Rarity = RarityOfColor((const float*)(Data + p * 0x28 + 8));
+        if (Rarity < 0)
+            continue;
+
+        UObject*& Picture = Painted[{ Icon, Rarity }];
+        if (!Picture)
         {
-            const uint8* Ids = SlotData + n * SlotSize + ItemsOffset;
-            const uint8* Id = *(const uint8* const*)Ids;
-            if (Id && *(const int32*)(Ids + 8) > 0)
-                for (auto Item : Items)
-                {
-                    const int32 EntryOffset = ReflectedOffset(Item, "ItemEntry");
-                    if (EntryOffset < 0 || memcmp((const uint8*)Item + EntryOffset + GuidOffset, Id, 16) != 0)
-                        continue;
-
-                    const std::wstring Tag = L"_" + WideObjectName(Item) + L"_";
-                    for (auto Material : Materials)
-                    {
-                        if (WideObjectName(Material).find(Tag) == std::wstring::npos)
-                            continue;
-
-                        const int32 Textures = ReflectedOffset(Material, "TextureParameterValues");
-                        const int32 Vectors = ReflectedOffset(Material, "VectorParameterValues");
-                        if (Textures < 0 || Vectors < 0)
-                            continue;
-
-                        uint8* Data = *(uint8**)((const uint8*)Material + Textures);
-                        int32 Num = *(const int32*)((const uint8*)Material + Textures + 8);
-                        for (int p = 0; Data && p < Num && p < 64; p++)
-                            if (std::string(((FName*)(Data + p * 0x20))->ToString().c_str()) == "Icon")
-                                Icon = *(UObject**)(Data + p * 0x20 + 8);
-
-                        Data = *(uint8**)((const uint8*)Material + Vectors);
-                        Num = *(const int32*)((const uint8*)Material + Vectors + 8);
-                        for (int p = 0; Data && p < Num && p < 64; p++)
-                            if (std::string(((FName*)(Data + p * 0x28))->ToString().c_str()) == "Rarity 1")
-                                Rarity = RarityOfColor((const float*)(Data + p * 0x28 + 8));
-
-                        if (Icon && Rarity >= 0)
-                            break;
-                    }
-                    break;
-                }
-        }
-
-        if (!Layer.Ammo && StillThere(HealthText, HealthIndex))
-        {
-            Layer.Ammo = AddAmmoText(Overlay, HealthText);
-            Layer.AmmoIndex = Layer.Ammo ? Layer.Ammo->Index : -1;
-        }
-
-        // Without both, the game's own card is left showing.
-        const bool bShow = Icon && Rarity >= 0;
-        if (bShow)
-        {
-            SetPicture(Layer.Back, "SetBrushFromTextureDynamic", GRarityPictures[Rarity].Picture);
-            SetPicture(Layer.Front, "SetBrushFromTexture", Icon);
-        }
-        SetShown(Layer.Back, bShow);
-        SetShown(Layer.Front, bShow);
-
-        Layer.Item = nullptr;
-        if (bShow)
-            for (auto Item : Items)
+            Picture = PaintCard(World, GRarityPictures[Rarity].Picture, Icon);
+            if (!Picture)
             {
-                const int32 EntryOffset = ReflectedOffset(Item, "ItemEntry");
-                if (EntryOffset >= 0 && memcmp((const uint8*)Item + EntryOffset + GuidOffset, LastIds[n], 16) == 0)
-                {
-                    Layer.Item = Item;
-                    Layer.ItemIndex = Item->Index;
-                    break;
-                }
+                bFailed = true;
+                TellServer(L"hotbar gradient: the card picture could not be painted.");
+                return;
             }
-        Layer.Shown = -1;
-        if (StillThere(Layer.Ammo, Layer.AmmoIndex))
-            SetShown(Layer.Ammo, false);
-        UpdateAmmo(Layer, LastIds[n]);
-
-        // Once a game, for the first gun or item: says why a count would be missing.
-        static bool bAmmoReported = false;
-        if (!bAmmoReported && n > 0 && bShow)
-        {
-            bAmmoReported = true;
-            TellServer(std::wstring(L"hotbar ammo: healthText=") + (StillThere(HealthText, HealthIndex) ? L"1" : L"0") +
-                L" textMade=" + (StillThere(Layer.Ammo, Layer.AmmoIndex) ? L"1" : L"0") +
-                L" item=" + (Layer.Item ? L"1" : L"0") + L" number=" + std::to_wstring(Layer.Shown));
+            TUObjectArray::GetItemByIndex(Picture->Index)->Flags |= 0x40000000;
+            Ours.insert(Picture);
         }
+
+        alignas(16) uint8 Params[0x200] = {};
+        if (PutParam(Params, Set, "ParameterName", IconEntry, sizeof(FName)) && PutParam(Params, Set, "Value", &Picture, 8))
+            Material->ProcessEvent(Set, Params);
     }
 }
 

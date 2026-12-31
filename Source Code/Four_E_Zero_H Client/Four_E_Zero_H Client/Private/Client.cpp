@@ -3184,7 +3184,7 @@ static void FindNamePanel(const std::wstring& Name)
         if (Shown == Name || (Object == GPanelName.Object && Shown.find(Name) != std::wstring::npos))
         {
             Panel = Entry;
-            Text = { Object, i };
+            Text = { Object, Object->Index };
         }
     }
 

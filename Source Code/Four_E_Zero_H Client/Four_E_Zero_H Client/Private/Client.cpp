@@ -3862,6 +3862,199 @@ static UObject* PaintCard(UObject* World, UObject* Gradient, UObject* Icon)
     return bPainted ? Target : nullptr;
 }
 
+// ---- plain 1.6 style ammo on the hotbar: count on the left, ammo icon on the right ----
+static bool IsA(const UObject* Object, const wchar_t* ClassName)
+{
+    for (const UStruct* Struct = Object ? Object->Class : nullptr; Struct; Struct = Struct->GetSuper())
+        if (WideObjectName((const UObject*)Struct) == ClassName)
+            return true;
+    return false;
+}
+
+static UObject* ObjectAt(const UObject* Object, const char* Property)
+{
+    const int32 Offset = Object ? ReflectedOffset(Object, Property) : -1;
+    return Offset >= 0 ? GetFromOffset<UObject*>(Object, (uint32)Offset) : nullptr;
+}
+
+static std::vector<UObject*> ChildrenOf(UObject* Panel)
+{
+    std::vector<UObject*> Children;
+    const int32 Offset = ReflectedOffset(Panel, "Slots");
+    if (Offset < 0)
+        return Children;
+    UObject** Slots = *(UObject***)((uint8*)Panel + Offset);
+    const int32 Num = *(const int32*)((uint8*)Panel + Offset + 8);
+    for (int i = 0; Slots && i < Num && i < 32; i++)
+        if (UObject* Child = ObjectAt(Slots[i], "Content"))
+            Children.push_back(Child);
+    return Children;
+}
+
+// The first widget of this class at or inside the widget (the icon or count may sit in a size box).
+static UObject* FindInside(UObject* Widget, const wchar_t* ClassName, int Depth = 0)
+{
+    if (!Widget || Depth > 4)
+        return nullptr;
+    if (IsA(Widget, ClassName))
+        return Widget;
+    if (IsA(Widget, L"PanelWidget"))
+        for (UObject* Child : ChildrenOf(Widget))
+            if (UObject* Found = FindInside(Child, ClassName, Depth + 1))
+                return Found;
+    return nullptr;
+}
+
+// No drop shadow and no outline.
+static void PlainText(UObject* Text)
+{
+    const int32 Shadow = ReflectedOffset(Text, "ShadowColorAndOpacity");
+    if (Shadow >= 0 && *(float*)((uint8*)Text + Shadow + 12) != 0.f)
+        if (auto Function = Text->GetFunction("SetShadowColorAndOpacity"))
+        {
+            float Clear[4] = {};
+            Text->ProcessEvent((UFunction*)Function, Clear);
+        }
+
+    static auto Info = FindStruct("SlateFontInfo");
+    static auto Outline = FindStruct("FontOutlineSettings");
+    const int32 Offset = ReflectedOffset(Text, "Font");
+    auto SetFont = Text->GetFunction("SetFont");
+    if (!Info || !Outline || Offset < 0 || !SetFont)
+        return;
+    const uint32 Settings = Info->GetOffset("OutlineSettings");
+    const uint32 SizeAt = Outline->GetOffset("OutlineSize");
+    const int32 Size = Info->GetPropertiesSize();
+    alignas(16) uint8 Font[0x200] = {};
+    if (Settings == (uint32)-1 || SizeAt == (uint32)-1 || Size <= 0 || Size > (int32)sizeof(Font))
+        return;
+    memcpy(Font, (uint8*)Text + Offset, Size);
+    if (*(int32*)(Font + Settings + SizeAt) == 0)
+        return;
+    *(int32*)(Font + Settings + SizeAt) = 0;
+    Text->ProcessEvent((UFunction*)SetFont, Font);
+}
+
+// Takes the icon out of its row and puts it back at the end, after the count.
+static void MoveToRight(UObject* Row, UObject* Icon)
+{
+    auto Remove = Icon->GetFunction("RemoveFromParent");
+    auto Add = Row->GetFunction("AddChildToHorizontalBox");
+    if (!Remove || !Add)
+        return;
+    uint8 None[0x10] = {};
+    Icon->ProcessEvent((UFunction*)Remove, None);
+
+    struct { UObject* Content; UObject* Slot; } Put{ Icon, nullptr };
+    Row->ProcessEvent((UFunction*)Add, &Put);
+    if (!Put.Slot)
+        return;
+    uint8 Centre = 2;
+    if (auto Function = Put.Slot->GetFunction("SetVerticalAlignment"))
+        Put.Slot->ProcessEvent((UFunction*)Function, &Centre);
+    if (auto Function = Put.Slot->GetFunction("SetPadding"))
+    {
+        float Margin[4] = { 2.f, 0.f, 0.f, 0.f };   // left, top, right, bottom
+        Put.Slot->ProcessEvent((UFunction*)Function, Margin);
+    }
+}
+
+static void HotbarAmmoLayout(const std::vector<UObject*>& Materials)
+{
+    static auto Brush = FindStruct("SlateBrush");
+    const uint32 Resource = Brush ? Brush->GetOffset("ResourceObject") : (uint32)-1;
+    if (Resource == (uint32)-1 || Materials.empty())
+        return;
+
+    // The item cards are the widgets that draw one of the card materials.
+    std::unordered_set<const UObject*> Cards, Wanted(Materials.begin(), Materials.end());
+    std::vector<UObject*> Rows, Texts;
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class || Object->IsDefaultObject())
+            continue;
+        if (IsA(Object, L"HorizontalBox"))
+            Rows.push_back(Object);
+        else if (IsA(Object, L"TextBlock"))
+            Texts.push_back(Object);
+        else if (IsA(Object, L"Image"))
+        {
+            const int32 Offset = ReflectedOffset(Object, "Brush");
+            const UObject* Outer = (const UObject*)Object->Outer;
+            if (Offset >= 0 && Outer && Wanted.count(GetFromOffset<UObject*>(Object, (uint32)Offset + Resource)))
+                Cards.insert((const UObject*)Outer->Outer);
+        }
+    }
+    if (Cards.empty())
+        return;
+
+    auto InCard = [&](const UObject* Widget)
+    {
+        for (auto At = (const UObject*)Widget->Outer; At; At = (const UObject*)At->Outer)
+            if (Cards.count(At))
+                return true;
+        return false;
+    };
+
+    // Every number on a card loses its shadow, however the card is laid out.
+    for (UObject* Text : Texts)
+        if (InCard(Text))
+            PlainText(Text);
+
+    bool bFound = false;
+    for (UObject* Row : Rows)
+    {
+        if (!InCard(Row))
+            continue;
+
+        UObject* Count = nullptr;
+        UObject* Icon = nullptr;
+        int CountAt = -1, IconAt = -1;
+        const std::vector<UObject*> Children = ChildrenOf(Row);
+        for (int c = 0; c < (int)Children.size(); c++)
+        {
+            if (UObject* Text = FindInside(Children[c], L"TextBlock"))
+                Count = Text, CountAt = c;
+            else if (FindInside(Children[c], L"Image"))
+                Icon = Children[c], IconAt = c;
+        }
+        if (!Count || !Icon)
+            continue;
+
+        bFound = true;
+        if (IconAt < CountAt)
+            MoveToRight(Row, Icon);
+    }
+
+    // The card is laid out differently from what is expected: write down what is in it, once.
+    static int Misses = 0;
+    if (bFound || Misses < 0 || ++Misses < 40)
+        return;
+    Misses = -1;
+    wchar_t Home[MAX_PATH] = {};
+    const DWORD Length = GetEnvironmentVariableW(L"USERPROFILE", Home, MAX_PATH);
+    if (!Length || Length >= MAX_PATH)
+        return;
+    std::wofstream Out(std::wstring(Home) + L"\\Desktop\\hotbar_layout.txt");
+    for (int i = 0; i < TUObjectArray::Num(); i++)
+    {
+        auto Object = (const UObject*)TUObjectArray::GetObjectByIndex(i);
+        if (!Object || !Object->Class)
+            continue;
+        std::wstring Path = WideObjectName(Object);
+        bool bInCard = false;
+        for (auto At = (const UObject*)Object->Outer; At; At = (const UObject*)At->Outer)
+        {
+            Path = WideObjectName(At) + L"." + Path;
+            bInCard |= Cards.count(At) != 0;
+        }
+        if (bInCard)
+            Out << WideObjectName((const UObject*)Object->Class) << L"  " << Path << L"\n";
+    }
+    TellServer(L"hotbar ammo: no ammo row found, wrote hotbar_layout.txt to the desktop.");
+}
+
 static void HotbarGradientTick(ULONGLONG Now)
 {
     static ULONGLONG LastRun = 0;
@@ -3903,6 +4096,8 @@ static void HotbarGradientTick(ULONGLONG Now)
     }
     if (!World)
         return;
+
+    HotbarAmmoLayout(Materials);
 
     for (UObject* Material : Materials)
     {

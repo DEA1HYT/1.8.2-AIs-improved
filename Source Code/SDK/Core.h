@@ -1,4 +1,7 @@
 #pragma once
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <tuple>
 using namespace UC;
 
@@ -235,13 +238,7 @@ namespace SDK
             return ObjectFlags & 0x10;
         }
 
-        __declspec(noinline) uint32 GetOffset(const char* Name, uint64_t CastFlags = 0) const
-        {
-            auto Prop = GetProperty(Name, CastFlags);
-            if (!Prop)
-                return -1;
-            return GetFromOffset<uint32>(Prop, Offsets::Offset_Internal);
-        }
+        uint32 GetOffset(const char* Name, uint64_t CastFlags = 0) const;
 
         bool IsA(const class UClass* Clss) const
         {
@@ -349,14 +346,7 @@ namespace SDK
 
         const UField* GetProperty(const char* Name, uint64_t CastFlags = 0) const;
 
-        uint32_t GetOffset(const char* Name, uint64_t CastFlags = 0) const
-        {
-            auto Prop = GetProperty(Name, CastFlags);
-            if (!Prop)
-                return -1;
-
-            return GetFromOffset<uint32>(Prop, Offsets::Offset_Internal);
-        }
+        uint32_t GetOffset(const char* Name, uint64_t CastFlags = 0) const;
     };
 
     class UClass : public UStruct
@@ -404,6 +394,43 @@ namespace SDK
         }
 
         return nullptr;
+    }
+
+    // Finding a property by name walks every field of the class and its parents. Code here does that for
+    // thousands of objects many times a second, so each answer is remembered. An offset is a plain number,
+    // and the key includes the class's own name in case its address is ever used again.
+    inline uint32_t UStruct::GetOffset(const char* Name, uint64_t CastFlags) const
+    {
+        struct FKnown
+        {
+            const UStruct* Struct;
+            int32_t NameIndex, NameNumber;
+            uint64_t Flags;
+            std::string Property;
+            uint32_t Offset;
+        };
+        thread_local std::unordered_multimap<size_t, FKnown> Known;
+
+        const size_t Key = std::hash<const void*>()(this) ^ (std::hash<std::string_view>()(Name) * 31);
+        auto Range = Known.equal_range(Key);
+        for (auto It = Range.first; It != Range.second; ++It)
+        {
+            const FKnown& K = It->second;
+            if (K.Struct == this && K.NameIndex == (int32_t)this->Name.ComparisonIndex &&
+                K.NameNumber == (int32_t)this->Name.Number && K.Flags == CastFlags && K.Property == Name)
+                return K.Offset;
+        }
+
+        auto Prop = GetProperty(Name, CastFlags);
+        const uint32_t Offset = Prop ? GetFromOffset<uint32>(Prop, Offsets::Offset_Internal) : (uint32_t)-1;
+        Known.emplace(Key, FKnown{ this, (int32_t)this->Name.ComparisonIndex, (int32_t)this->Name.Number,
+            CastFlags, Name, Offset });
+        return Offset;
+    }
+
+    inline uint32 UObject::GetOffset(const char* Name, uint64_t CastFlags) const
+    {
+        return ((const UStruct*)Class)->GetOffset(Name, CastFlags);
     }
 
     inline const UField* UObject::GetProperty(const char* Name, uint64_t CastFlags) const

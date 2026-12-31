@@ -139,6 +139,9 @@ namespace BotAI
     // Sets a pawn's shield even where the game's SetShield does nothing.
     void GiveShield(AFortPlayerPawnAthena* Pawn, float OldShield, float NewShield);
 
+    // A real player's floor or stair, so bots can build on the same grid.
+    void NoteBuildGrid(const UObject* Piece, const FVector& Loc);
+
     // Writes a line to the server log.
     void Note(const char* Text);
 }

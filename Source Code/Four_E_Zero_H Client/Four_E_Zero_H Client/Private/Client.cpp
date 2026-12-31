@@ -1829,6 +1829,8 @@ static void ReadShotgunSpread()
         GSemiShotgunWider = Chosen;
 }
 
+static std::map<const UObject*, float*> GSemiSpread;   // semi-auto shotgun -> its hip-fire Spread value
+
 // Widens one gun's spread, in the stats row that the gun itself points to.
 static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset, uint32 AimOffset,
                      std::map<float*, std::pair<float, float>>& Values, int& Changed)
@@ -1884,7 +1886,10 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
         Wider /= kPumpAccuracyKept;
     const bool bSemiShotgun = std::string(RowName.c_str()).find("Shotgun_SemiAuto") != std::string::npos;
     if (bSemiShotgun)
+    {
         Wider *= GSemiShotgunWider;
+        GSemiSpread[Gun] = Value;
+    }
 
     auto Write = [&](float* Field, float Stock, float Target)
     {
@@ -2162,12 +2167,54 @@ static float LinearFromByte(int Byte)
     return C <= 0.04045f ? C / 12.92f : powf((C + 0.055f) / 1.055f, 2.4f);
 }
 
+// The epic semi-auto shotgun's own icon doesn't load, so it is given the rare one's (the same gun).
+static void FixShotgunIcon()
+{
+    std::vector<const UObject*> Epic;
+    const UObject* Rare = nullptr;
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"ItemDefinition"); }))
+    {
+        auto Object = (const UObject*)Item;
+        if (!Object || !Object->Class || Object->IsDefaultObject())
+            continue;
+        const std::wstring& Name = WideObjectName(Object);
+        if (Name.find(L"Shotgun_SemiAuto") == std::wstring::npos)
+            continue;
+        if (Name.find(L"_VR_") != std::wstring::npos)
+            Epic.push_back(Object);
+        else if (Name.find(L"_R_") != std::wstring::npos)
+            Rare = Object;
+    }
+    if (!Rare)
+        return;
+
+    for (const char* Property : { "SmallPreviewImage", "LargePreviewImage" })
+    {
+        const int32 From = ReflectedOffset(Rare, Property);
+        if (From < 0)
+            continue;
+        // A soft object pointer: 0x28 bytes, ending in a sub-path string. Only copied while that string is
+        // empty, so the two items never share memory.
+        const uint8* Source = (const uint8*)Rare + From;
+        if (*(const int32*)(Source + 0x20) != 0)
+            continue;
+        for (const UObject* Gun : Epic)
+        {
+            const int32 To = ReflectedOffset(Gun, Property);
+            if (To >= 0 && *(const int32*)((const uint8*)Gun + To + 0x20) == 0)
+                memcpy((uint8*)Gun + To, Source, 0x28);
+        }
+    }
+}
+
 static void RarityColorsTick(ULONGLONG Now)
 {
     static ULONGLONG LastScan = 0;
     if ((LastScan && Now - LastScan < 2000) || !TakeScanTurn(Now))
         return;
     LastScan = Now;
+
+    FixShotgunIcon();
 
     static auto Struct = FindStruct("FortRarityItemData");
     if (!Struct)
@@ -2381,6 +2428,16 @@ static void AimAccuracyTick(ULONGLONG Now)
     }
 
     SetPerfectAim(bPerfect);
+
+    // The game only picks up a changed Spread when the gun is fired, so the semi-auto shotgun's
+    // resting spread (and crosshair) is raised here too.
+    const auto Semi = GSemiSpread.find(ObjectProperty(Weapon, "WeaponData"));
+    if (Semi != GSemiSpread.end() && !bAiming)
+    {
+        const int32 LiveOffset = ReflectedOffset(Weapon, "CurrentReticleSpread");
+        if (LiveOffset >= 0 && GetFromOffset<float>(Weapon, (uint32)LiveOffset) < *Semi->second)
+            GetFromOffset<float>(Weapon, (uint32)LiveOffset) = *Semi->second;
+    }
 }
 
 // Writes the names of the health and shield HUD objects, so the right widgets can be resized.
@@ -2978,6 +3035,20 @@ struct FPanelPart
 
 static std::vector<FPanelPart> GPanelHidden;
 static FPanelPart GPanelName;
+static std::vector<FPanelPart> GPanelSmallName;   // the small gray copy of your name, which shows the ID instead
+
+// Made up once each time the game starts.
+static const std::wstring& MatchId()
+{
+    static std::wstring Id;
+    if (Id.empty())
+    {
+        std::random_device Random;
+        for (int n = 0; n < 32; n++)
+            Id += L"0123456789abcdef"[Random() % 16];
+    }
+    return Id;
+}
 
 // Puts the name where real 1.6 has it: the text box's top-left corner at (18, 35) on a 1920x1080 screen.
 // Where the HUD lays the box out isn't known, so this measures where it is and moves it by the difference.
@@ -3166,6 +3237,8 @@ static void FindNamePanel(const std::wstring& Name)
 {
     // Every part of every entry, with whether it is a picture.
     std::vector<std::pair<const UObject*, std::pair<bool, FPanelPart>>> Parts;
+    std::vector<std::pair<const UObject*, FPanelPart>> Copies;   // texts showing your name or the ID
+    bool bKept = false;   // the big name found last time is still there
     const UObject* Panel = nullptr;
     FPanelPart Text;
 
@@ -3202,14 +3275,22 @@ static void FindNamePanel(const std::wstring& Name)
             continue;
 
         const std::wstring Shown = TextToWide(GetFromOffset<FText>(Object, (uint32)Offset));
-        if (Shown == Name || (Object == GPanelName.Object && Shown.find(Name) != std::wstring::npos))
+        if (Shown == Name || Shown == MatchId())
+            Copies.push_back({ Entry, { Object, Object->Index } });
+        const bool bSame = Object == GPanelName.Object && Shown.find(Name) != std::wstring::npos;
+        if (!bKept && (bSame || Shown == Name))
         {
+            bKept = bSame;
             Panel = Entry;
             Text = { Object, Object->Index };
         }
     }
 
     GPanelName = Text;
+    GPanelSmallName.clear();
+    for (auto& [Entry, Part] : Copies)
+        if (Entry == Panel && Part.Object != Text.Object)
+            GPanelSmallName.push_back(Part);
     // Your own pictures go, and the whole of every other entry: those names are listed under yours.
     GPanelHidden.clear();
     if (Panel)
@@ -3257,6 +3338,12 @@ static void NamePanelTick(ULONGLONG Now)
 
     // Checked every time too, because the HUD can put its own text style back.
     SetBurbankFont(GPanelName.Object);
+
+    static FText IdText = MakeText(MatchId());
+    for (auto& Part : GPanelSmallName)
+        if (Part.Alive())
+            if (auto Function = Part.Object->GetFunction("SetText"))
+                Part.Object->ProcessEvent((UFunction*)Function, &IdText);
 
     for (auto& Part : GPanelHidden)
     {
@@ -3378,6 +3465,20 @@ static void ApplyPotato(UObject* World, int Level)
     Set(L"r.EmitterSpawnRateScale", Slide(1.f, 0.1f));
 }
 
+// Stops drawing things too small or far away to matter. Players and buildings are not affected.
+static void ApplyCulling(UObject* World)
+{
+    for (const wchar_t* Command : {
+            L"r.AllowOcclusionQueries 1",           // don't draw what is hidden behind something else
+            L"r.Shadow.RadiusThreshold 0.08",       // no shadows for things this small on screen
+            L"r.MinScreenRadiusForCSMDepth 0.05",   // the same for sun shadows
+            L"r.Shadow.DistanceScale 0.6",          // shadows end sooner
+            L"r.MinScreenRadiusForLights 0.08",     // small, distant lights are skipped
+            L"r.LightMaxDrawDistanceScale 0.5",
+            L"foliage.MinimumScreenSize 0.0001" })  // tiny distant foliage is skipped
+        UKismetSystemLibrary::ExecuteConsoleCommand((UWorld*)World, FString(Command), nullptr);
+}
+
 // Applied when the level is changed, and again in each new map.
 static void PotatoTick(ULONGLONG)
 {
@@ -3386,7 +3487,17 @@ static void PotatoTick(ULONGLONG)
 
     const int Level = GameOptions::Potato;
     auto World = UWorld::GetWorld();
-    if (!World || !LocalController() || (Level == Applied && (World == AppliedWorld || !Level)))
+    if (!World || !LocalController())
+        return;
+
+    static const void* CulledWorld = nullptr;
+    if (World != CulledWorld)
+    {
+        CulledWorld = World;
+        ApplyCulling((UObject*)World);
+    }
+
+    if (Level == Applied && (World == AppliedWorld || !Level))
         return;
 
     Applied = Level;
@@ -4565,6 +4676,14 @@ static void MatchIdTick(ULONGLONG Now)
     LastRun = Now;
     UObject* Name = (UObject*)GPanelName.Object;
 
+    if (!GPanelSmallName.empty())
+    {
+        if (StillThere(Text, TextIndex))
+            SetShown(Text, false);
+        Text = nullptr;
+        return;
+    }
+
     if (!StillThere(Text, TextIndex) || !StillThere(Parent, ParentIndex) || NameIndex != Name->Index)
     {
         if (Now - LastMade < 2000 || !TakeScanTurn(Now))
@@ -4623,14 +4742,7 @@ static void MatchIdTick(ULONGLONG Now)
                 Slot->ProcessEvent((UFunction*)Function, None);
         }
 
-        static std::wstring Id;
-        if (Id.empty())
-        {
-            std::random_device Random;
-            for (int n = 0; n < 32; n++)
-                Id += L"0123456789abcdef"[Random() % 16];
-        }
-        FText Shown = MakeText(Id);
+        FText Shown = MakeText(MatchId());
         if (auto Function = Text->GetFunction("SetText"))
             Text->ProcessEvent((UFunction*)Function, &Shown);
 

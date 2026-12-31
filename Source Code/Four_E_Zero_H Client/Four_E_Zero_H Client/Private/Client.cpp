@@ -17,6 +17,7 @@
 #include <cmath>
 #include <algorithm>
 #include "../Public/GameOptions.h"
+#include "../../../Four_E_Zero_H/FortniteGame/Public/Nocturno.h"
 
 bool bEOREnabled = true;
 bool bDisablePreEdits = false;
@@ -1731,7 +1732,7 @@ static bool GPerfectAim = false;                // spread is zeroed for a steady
 
 // What happened, shown on the first line of the F3 HUD list.
 static int GSpreadGuns = 0, GSpreadWritten = 0, GSpreadBad = 0;
-static int GStepFaults[19] = {};
+static int GStepFaults[20] = {};
 static int GMapFunction = 0, GMapLoaded = 0, GMapMaterials = 0;   // for the F3 list
 
 // A gun's link to its row in a stats table.
@@ -3176,7 +3177,7 @@ static void RunStep(int Index, const wchar_t* Name, void (*Step)(ULONGLONG), ULO
 
     // A step that keeps crashing rests for 30 seconds and is then tried again, so that a few crashes
     // (while a map is loading, say) do not switch an option off until the game is restarted.
-    static ULONGLONG RestUntil[19] = {};
+    static ULONGLONG RestUntil[20] = {};
     if (Now < RestUntil[Index] || !StepFaulted(Step, Now))
         return;
     if (Faults[Index] >= 2)
@@ -3621,6 +3622,9 @@ struct FSlotLayers
     UObject* Back = nullptr;
     UObject* Front = nullptr;
     int32 BackIndex = -1, FrontIndex = -1;
+    UObject* Ammo = nullptr;          // our own count: ours covers the one the card draws
+    const UObject* Item = nullptr;
+    int32 AmmoIndex = -1, ItemIndex = -1, Shown = -1;
 };
 
 static bool StillThere(const UObject* Object, int32 Index)
@@ -3782,8 +3786,101 @@ static void RaiseAboveLayers(UObject* Overlay, UObject* Back, UObject* Front)
     }
 }
 
-// How much bigger than the slot the weapon picture is drawn. Raise or lower to taste.
-static constexpr float HotbarIconScale = 1.3f;
+// The ammo count in the bottom right of a slot, in the health bar's font.
+static UObject* AddAmmoText(UObject* Overlay, const UObject* HealthText)
+{
+    static auto TextClass = (UClass*)FindClass("TextBlock");
+    static auto Info = FindStruct("SlateFontInfo");
+    auto Add = Overlay->GetFunction("AddChildToOverlay");
+    const int32 FontOffset = ReflectedOffset(HealthText, "Font");
+    if (!TextClass || !Info || !Add || FontOffset < 0)
+        return nullptr;
+
+    UObject* Text = (UObject*)UGameplayStatics::SpawnObject(TextClass, (UObject*)Overlay->Outer);
+    if (!Text)
+        return nullptr;
+
+    struct { UObject* Content; UObject* Slot; } Put{ Text, nullptr };
+    Overlay->ProcessEvent((UFunction*)Add, &Put);
+    if (!Put.Slot)
+        return nullptr;
+
+    uint8 End = 3;   // right, bottom
+    if (auto Function = Put.Slot->GetFunction("SetHorizontalAlignment"))
+        Put.Slot->ProcessEvent((UFunction*)Function, &End);
+    if (auto Function = Put.Slot->GetFunction("SetVerticalAlignment"))
+        Put.Slot->ProcessEvent((UFunction*)Function, &End);
+    if (auto Function = Put.Slot->GetFunction("SetPadding"))
+    {
+        float Margin[4] = { 0.f, 0.f, 8.f, 4.f };
+        Put.Slot->ProcessEvent((UFunction*)Function, Margin);
+    }
+
+    const int32 Size = Info->GetPropertiesSize();
+    const uint32 SizeOffset = Info->GetOffset("Size");
+    uint8 Font[0x200] = {};
+    if (Size > 0 && Size <= (int32)sizeof(Font) && SizeOffset != (uint32)-1)
+    {
+        memcpy(Font, (const uint8*)HealthText + FontOffset, Size);
+        *(int32*)(Font + SizeOffset) = 18;
+        if (auto Function = Text->GetFunction("SetFont"))
+            Text->ProcessEvent((UFunction*)Function, Font);
+    }
+    SetShown(Text, false);
+    return Text;
+}
+
+// The number for an item: the stack size, or a gun's loaded ammo. -1 for none (the pickaxe).
+static int32 SlotNumber(const UObject* Item, const uint8* Id)
+{
+    static auto Entry = FindStruct("FortItemEntry");
+    const int32 EntryOffset = ReflectedOffset(Item, "ItemEntry");
+    if (!Entry || EntryOffset < 0)
+        return -1;
+    const uint32 DefinitionOffset = Entry->GetOffset("ItemDefinition");
+    const uint32 CountOffset = Entry->GetOffset("Count");
+    const uint32 LoadedOffset = Entry->GetOffset("LoadedAmmo");
+    if (DefinitionOffset == (uint32)-1 || CountOffset == (uint32)-1 || LoadedOffset == (uint32)-1)
+        return -1;
+
+    const uint8* Data = (const uint8*)Item + EntryOffset;
+    const UObject* Definition = *(const UObject* const*)(Data + DefinitionOffset);
+    if (!Definition || WideObjectName((const UObject*)Definition->Class).find(L"Melee") != std::wstring::npos)
+        return -1;
+    const int32 Count = *(const int32*)(Data + CountOffset);
+    if (Count > 1)
+        return Count;
+
+    // The gun in your hands counts its shots itself.
+    auto Controller = LocalController();
+    const int32 PawnOffset = Controller ? ReflectedOffset((const UObject*)Controller, "Pawn") : -1;
+    const UObject* Pawn = PawnOffset >= 0 ? GetFromOffset<UObject*>(Controller, (uint32)PawnOffset) : nullptr;
+    const int32 WeaponOffset = Pawn ? ReflectedOffset(Pawn, "CurrentWeapon") : -1;
+    const UObject* Weapon = WeaponOffset >= 0 ? GetFromOffset<UObject*>(Pawn, (uint32)WeaponOffset) : nullptr;
+    const int32 GuidOffset = Weapon ? ReflectedOffset(Weapon, "ItemEntryGuid") : -1;
+    const int32 AmmoOffset = Weapon ? ReflectedOffset(Weapon, "AmmoCount") : -1;
+    if (GuidOffset >= 0 && AmmoOffset >= 0 && memcmp((const uint8*)Weapon + GuidOffset, Id, 16) == 0)
+        return GetFromOffset<int32>(Weapon, (uint32)AmmoOffset);
+
+    return *(const int32*)(Data + LoadedOffset);
+}
+
+static void UpdateAmmo(FSlotLayers& Layer, const uint8* Id)
+{
+    if (!StillThere(Layer.Ammo, Layer.AmmoIndex))
+        return;
+    const int32 Number = StillThere(Layer.Item, Layer.ItemIndex) ? SlotNumber(Layer.Item, Id) : -1;
+    if (Number == Layer.Shown)
+        return;
+    Layer.Shown = Number;
+    if (Number >= 0)
+    {
+        FText Text = MakeText(std::to_wstring(Number));
+        if (auto Function = Layer.Ammo->GetFunction("SetText"))
+            Layer.Ammo->ProcessEvent((UFunction*)Function, &Text);
+    }
+    SetShown(Layer.Ammo, Number >= 0);
+}
 
 static void HotbarGradientTick(ULONGLONG Now)
 {
@@ -3846,9 +3943,17 @@ static void HotbarGradientTick(ULONGLONG Now)
             SetShown(Layers[n].Back, false);
         if (StillThere(Layers[n].Front, Layers[n].FrontIndex))
             SetShown(Layers[n].Front, false);
+        if (StillThere(Layers[n].Ammo, Layers[n].AmmoIndex))
+            SetShown(Layers[n].Ammo, false);
+        Layers[n].Item = nullptr;
+        Layers[n].Shown = -1;
     }
     if (bChanged)
         ChangedAt = Now;
+
+    for (int n = 0; n < 6; n++)
+        if (Layers[n].Item)
+            UpdateAmmo(Layers[n], LastIds[n]);
 
     // Scan at once on a change, often just after it (the new card may not exist yet), else now and then.
     const ULONGLONG Wait = Now - ChangedAt < 600 ? 50 : 500;
@@ -3856,6 +3961,8 @@ static void HotbarGradientTick(ULONGLONG Now)
         return;
     LastRun = Now;
 
+    static const UObject* HealthText = nullptr;
+    static int32 HealthIndex = -1;
     UObject* Overlays[6] = {};
     std::vector<const UObject*> Items, Materials;
     for (int i = 0; i < TUObjectArray::Num(); i++)
@@ -3870,6 +3977,20 @@ static void HotbarGradientTick(ULONGLONG Now)
             Items.push_back(Object);
         else if (Class == L"MaterialInstanceDynamic" && Name.rfind(L"ItemCardBackgroundMID_", 0) == 0)
             Materials.push_back(Object);
+        else if (Name == L"TextCurrentStat")
+        {
+            bool bHealth = false, bLive = false;
+            for (auto Outer = (const UObject*)Object->Outer; Outer; Outer = (const UObject*)Outer->Outer)
+            {
+                bHealth |= WideObjectName(Outer) == L"HitPointBarHealth";
+                bLive |= WideObjectName(Outer).find(L"FortGameInstance") != std::wstring::npos;
+            }
+            if (bHealth && bLive)
+            {
+                HealthText = (const UObject*)Object;
+                HealthIndex = i;
+            }
+        }
         else if (Name == L"Overlay_Content")
         {
             int Number = -1;
@@ -3898,15 +4019,10 @@ static void HotbarGradientTick(ULONGLONG Now)
         {
             Layer = {};
             Layer.Back = AddLayer(Overlay, 3.f);    // a little inside, so the slot's edge still shows
-            Layer.Front = Layer.Back ? AddLayer(Overlay, 6.f) : nullptr;
+            Layer.Front = Layer.Back ? AddLayer(Overlay, 3.f) : nullptr;
             if (!Layer.Front)
                 continue;
             RaiseAboveLayers(Overlay, Layer.Back, Layer.Front);
-            if (auto Function = Layer.Front->GetFunction("SetRenderScale"))
-            {
-                float Scale[2] = { HotbarIconScale, HotbarIconScale };
-                Layer.Front->ProcessEvent((UFunction*)Function, Scale);
-            }
             Layer.Overlay = Overlay;
             Layer.BackIndex = Layer.Back->Index;
             Layer.FrontIndex = Layer.Front->Index;
@@ -3956,6 +4072,12 @@ static void HotbarGradientTick(ULONGLONG Now)
                 }
         }
 
+        if (!Layer.Ammo && StillThere(HealthText, HealthIndex))
+        {
+            Layer.Ammo = AddAmmoText(Overlay, HealthText);
+            Layer.AmmoIndex = Layer.Ammo ? Layer.Ammo->Index : -1;
+        }
+
         // Without both, the game's own card is left showing.
         const bool bShow = Icon && Rarity >= 0;
         if (bShow)
@@ -3965,6 +4087,33 @@ static void HotbarGradientTick(ULONGLONG Now)
         }
         SetShown(Layer.Back, bShow);
         SetShown(Layer.Front, bShow);
+
+        Layer.Item = nullptr;
+        if (bShow)
+            for (auto Item : Items)
+            {
+                const int32 EntryOffset = ReflectedOffset(Item, "ItemEntry");
+                if (EntryOffset >= 0 && memcmp((const uint8*)Item + EntryOffset + GuidOffset, LastIds[n], 16) == 0)
+                {
+                    Layer.Item = Item;
+                    Layer.ItemIndex = Item->Index;
+                    break;
+                }
+            }
+        Layer.Shown = -1;
+        if (StillThere(Layer.Ammo, Layer.AmmoIndex))
+            SetShown(Layer.Ammo, false);
+        UpdateAmmo(Layer, LastIds[n]);
+
+        // Once a game, for the first gun or item: says why a count would be missing.
+        static bool bAmmoReported = false;
+        if (!bAmmoReported && n > 0 && bShow)
+        {
+            bAmmoReported = true;
+            TellServer(std::wstring(L"hotbar ammo: healthText=") + (StillThere(HealthText, HealthIndex) ? L"1" : L"0") +
+                L" textMade=" + (StillThere(Layer.Ammo, Layer.AmmoIndex) ? L"1" : L"0") +
+                L" item=" + (Layer.Item ? L"1" : L"0") + L" number=" + std::to_wstring(Layer.Shown));
+        }
     }
 }
 
@@ -4024,138 +4173,239 @@ static float WidthOf(UObject* Widget)
     return *(const float*)(Ask + Output);
 }
 
-// A letter in the middle of the overlay, in the health bar's font, then moved out to its tab.
-static void AddLetter(UObject* Overlay, const UObject* HealthText, const wchar_t* Letter, float X, float Y, float Width)
+// A letter in the middle of the overlay, in the health bar's font.
+static UObject* AddLetter(UObject* Overlay, const UObject* HealthText, const wchar_t* Letter, float Width)
 {
-    static auto TextClass = (UClass*)FindClass("TextBlock");
     static auto Info = FindStruct("SlateFontInfo");
-    auto Add = Overlay->GetFunction("AddChildToOverlay");
-    const int32 FontOffset = ReflectedOffset(HealthText, "Font");
-    if (!TextClass || !Info || !Add || FontOffset < 0)
-        return;
-
-    UObject* Text = (UObject*)UGameplayStatics::SpawnObject(TextClass, (UObject*)Overlay->Outer);
+    UObject* Text = AddAmmoText(Overlay, HealthText);
     if (!Text)
-        return;
+        return nullptr;
 
-    struct { UObject* Content; UObject* Slot; } Put{ Text, nullptr };
-    Overlay->ProcessEvent((UFunction*)Add, &Put);
-    if (!Put.Slot)
-        return;
-
+    const int32 SlotOffset = ReflectedOffset(Text, "Slot");
+    UObject* Slot = SlotOffset >= 0 ? GetFromOffset<UObject*>(Text, (uint32)SlotOffset) : nullptr;
+    if (!Slot)
+        return nullptr;
     uint8 Centre = 2;
-    if (auto Function = Put.Slot->GetFunction("SetHorizontalAlignment"))
-        Put.Slot->ProcessEvent((UFunction*)Function, &Centre);
-    if (auto Function = Put.Slot->GetFunction("SetVerticalAlignment"))
-        Put.Slot->ProcessEvent((UFunction*)Function, &Centre);
+    if (auto Function = Slot->GetFunction("SetHorizontalAlignment"))
+        Slot->ProcessEvent((UFunction*)Function, &Centre);
+    if (auto Function = Slot->GetFunction("SetVerticalAlignment"))
+        Slot->ProcessEvent((UFunction*)Function, &Centre);
+    if (auto Function = Slot->GetFunction("SetPadding"))
+    {
+        float None[4] = {};
+        Slot->ProcessEvent((UFunction*)Function, None);
+    }
 
     FText Shown = MakeText(Letter);
     if (auto Function = Text->GetFunction("SetText"))
         Text->ProcessEvent((UFunction*)Function, &Shown);
 
-    const int32 Size = Info->GetPropertiesSize();
-    const uint32 SizeOffset = Info->GetOffset("Size");
+    const int32 FontOffset = ReflectedOffset(HealthText, "Font");
+    const int32 Size = Info ? Info->GetPropertiesSize() : 0;
+    const uint32 SizeOffset = Info ? Info->GetOffset("Size") : (uint32)-1;
     uint8 Font[0x200] = {};
-    if (Size > 0 && Size <= (int32)sizeof(Font) && SizeOffset != (uint32)-1)
+    if (FontOffset >= 0 && Size > 0 && Size <= (int32)sizeof(Font) && SizeOffset != (uint32)-1)
     {
         memcpy(Font, (const uint8*)HealthText + FontOffset, Size);
         *(int32*)(Font + SizeOffset) = (int32)(Width * CompassFontSize + 0.5f);
         if (auto Function = Text->GetFunction("SetFont"))
             Text->ProcessEvent((UFunction*)Function, Font);
     }
+    SetShown(Text, true);
+    return Text;
+}
 
-    if (auto Function = Text->GetFunction("SetRenderTranslation"))
+// Where a widget is on screen (top left) and how big, in HUD units. False until it has been drawn.
+static bool Measure(UObject* Widget, float* At, float* Size)
+{
+    static auto Class = (UClass*)TUObjectArray::FindObject("SlateBlueprintLibrary", 0x20);
+    UObject* Library = Class ? (UObject*)Class->GetDefaultObj() : nullptr;
+    auto ToScreen = Library ? Library->GetFunction("LocalToViewport") : nullptr;
+    auto Geometry = Widget->GetFunction("GetCachedGeometry");
+    if (!ToScreen || !Geometry)
+        return false;
+
+    const uint32 Result = Geometry->GetOffset("ReturnValue");
+    const uint32 Context = ToScreen->GetOffset("WorldContextObject");
+    const uint32 Input = ToScreen->GetOffset("Geometry");
+    const uint32 View = ToScreen->GetOffset("ViewportPosition");
+    const int32 Bytes = Geometry->GetPropertiesSize() - (int32)Result;
+    if (Result > 0x100 || Context > 0x100 || Input > 0x100 || View > 0x100 || Bytes <= 0 || Bytes > 0x80)
+        return false;
+
+    alignas(16) uint8 Found[0x200] = {};
+    alignas(16) uint8 Ask[0x200] = {};
+    Widget->ProcessEvent((UFunction*)Geometry, Found);
+    *(UObject**)(Ask + Context) = Widget;
+    memcpy(Ask + Input, Found + Result, Bytes);
+    Library->ProcessEvent((UFunction*)ToScreen, Ask);
+
+    At[0] = *(const float*)(Ask + View);
+    At[1] = *(const float*)(Ask + View + 4);
+    Size[0] = Size[1] = WidthOf(Widget);
+    return Size[0] >= 50.f;
+}
+
+static void MoveBy(UObject* Widget, float X, float Y)
+{
+    if (auto Function = Widget->GetFunction("SetRenderTranslation"))
     {
-        float By[2] = { X * Width, Y * Width };
-        Text->ProcessEvent((UFunction*)Function, By);
+        float By[2] = { X, Y };
+        Widget->ProcessEvent((UFunction*)Function, By);
     }
 }
 
+// The mini map is moved in from the corner so the N and E tabs stay on screen,
+// and the row under it is moved down to make room for S. HUD units at 1920x1080.
+static constexpr float MapMoveLeft = 20.f;
+static constexpr float MapMoveDown = 14.f;
+static constexpr float RowMoveDown = 44.f;
+
 static void CompassTick(ULONGLONG Now)
 {
-    static ULONGLONG LastRun = 0;
-    static UObject* Tabs = nullptr;
-    static int32 TabsIndex = -1;
+    struct FPart
+    {
+        UObject* Object = nullptr;
+        int32 Index = -1;
+        void Set(UObject* Value) { Object = Value; Index = Value ? Value->Index : -1; }
+        bool Alive() const { return StillThere(Object, Index); }
+    };
+    static ULONGLONG LastRun = 0, LastScan = 0;
+    static FPart Overlay, Container, Frame, Tabs, Letters[4], Row[3];
+    // Where each letter sits from the middle of the map, as a fraction of its width.
+    static constexpr float Spot[4][2] = { { 0.000f, -0.536f }, { 0.000f, 0.542f }, { -0.548f, 0.006f }, { 0.515f, 0.014f } };
+    static const wchar_t* const Names[4] = { L"N", L"S", L"W", L"E" };
 
-    if (Now - LastRun < 2000 || !LocalController() || !TakeScanTurn(Now))
+    if (Now - LastRun < 250 || !LocalController() || !FetchIcon(GCompassPicture, Now))
         return;
     LastRun = Now;
 
-    // Still there, so this HUD already has its compass.
-    if (StillThere(Tabs, TabsIndex) || !FetchIcon(GCompassPicture, Now))
-        return;
-
-    static auto WidgetClass = FindClass("Widget");
-    if (!WidgetClass)
-        return;
-
-    UObject* Map = nullptr;
-    const UObject* HealthText = nullptr;
-    int Best = 1000;
-    std::wstring Seen;
-    for (int i = 0; i < TUObjectArray::Num(); i++)
+    if (!Tabs.Alive() || !Frame.Alive() || !Overlay.Alive() || !Container.Alive())
     {
-        auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
-        if (!Object || !Object->Class || !Object->IsA(WidgetClass) || Object->IsDefaultObject())
-            continue;
+        if (Now - LastScan < 2000 || !TakeScanTurn(Now))
+            return;
+        LastScan = Now;
 
-        bool bLive = false;
-        int Depth = 0;
-        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
-        if (Class.find(L"TextBlock") != std::wstring::npos &&
-            !PathWithin((const UObject*)Object, L"HitPointBarHealth", bLive, Depth).empty() && bLive)
-            HealthText = (const UObject*)Object;
+        static auto WidgetClass = FindClass("Widget");
+        if (!WidgetClass)
+            return;
 
-        const std::wstring Name = Lowered(WideObjectName((const UObject*)Object) + L" " + Class);
-        if (Name.find(L"minimap") == std::wstring::npos)
-            continue;
-        PathWithin((const UObject*)Object, L"AthenaHUD", bLive, Depth);
-        if (!bLive)
-            continue;
-
-        Seen += L" " + Class + L":" + WideObjectName((const UObject*)Object);
-        if (Depth < Best)
+        UObject* Map = nullptr;
+        const UObject* HealthText = nullptr;
+        for (auto& Part : Row)
+            Part.Set(nullptr);
+        for (int i = 0; i < TUObjectArray::Num(); i++)
         {
-            Best = Depth;
-            Map = Object;
+            auto Object = (UObject*)TUObjectArray::GetObjectByIndex(i);
+            if (!Object || !Object->Class || !Object->IsA(WidgetClass) || Object->IsDefaultObject())
+                continue;
+
+            const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
+            const bool bMap = Class == L"AthenaMinimapContainer_C";
+            const int Info = Class == L"AthenaGamePhaseWidget_C" ? 0 : Class == L"AthenaPlayersLeftWidget_C" ? 1
+                : Class == L"AthenaKillsWidget_C" ? 2 : -1;
+            const bool bHealth = WideObjectName((const UObject*)Object) == L"TextCurrentStat";
+            if (!bMap && Info < 0 && !bHealth)
+                continue;
+
+            bool bLive = false;
+            int Depth = 0;
+            const std::wstring In = PathWithin((const UObject*)Object, bHealth ? L"HitPointBarHealth" : L"AthenaHUD", bLive, Depth);
+            if (!bLive || In.empty())
+                continue;
+
+            if (bMap)
+                Map = Object;
+            else if (bHealth)
+                HealthText = (const UObject*)Object;
+            else
+                Row[Info].Set(Object);
+        }
+
+        UObject* Root = HeldObject(HeldObject(Map, "WidgetTree"), "RootWidget");
+        UObject* Parent = HeldObject(HeldObject(Map, "Slot"), "Parent");
+        float At[2], Size[2];
+        if (!HealthText || !Root || !IsOverlay(Parent) || !Measure(Root, At, Size))
+            return;
+
+        UObject* Image = AddLayer(Parent, 0.f);
+        if (!Image)
+            return;
+        SetPicture(Image, "SetBrushFromTextureDynamic", GCompassPicture.Picture);
+        SetShown(Image, true);
+
+        Overlay.Set(Parent);
+        Container.Set(Map);
+        Frame.Set(Root);
+        Tabs.Set(Image);
+        for (int n = 0; n < 4; n++)
+            Letters[n].Set(AddLetter(Parent, HealthText, Names[n], Size[0]));
+    }
+
+    MoveBy(Container.Object, -MapMoveLeft, MapMoveDown);
+    for (auto& Part : Row)
+        if (Part.Alive())
+            MoveBy(Part.Object, -MapMoveLeft, RowMoveDown);
+
+    // Measured every time, so the compass follows the map wherever the HUD puts it.
+    float MapAt[2], MapSize[2], BoxAt[2], BoxSize[2];
+    if (!Measure(Frame.Object, MapAt, MapSize) || !Measure(Overlay.Object, BoxAt, BoxSize))
+        return;
+
+    // The overlay is wider than the map, so both of its sides are needed.
+    float BoxHeight = BoxSize[1];
+    {
+        auto Geometry = Overlay.Object->GetFunction("GetCachedGeometry");
+        static auto Class = (UClass*)TUObjectArray::FindObject("SlateBlueprintLibrary", 0x20);
+        UObject* Library = Class ? (UObject*)Class->GetDefaultObj() : nullptr;
+        auto Local = Library ? Library->GetFunction("GetLocalSize") : nullptr;
+        if (Geometry && Local)
+        {
+            alignas(16) uint8 Found[0x200] = {};
+            alignas(16) uint8 Ask[0x200] = {};
+            const uint32 Result = Geometry->GetOffset("ReturnValue");
+            const uint32 Input = Local->GetOffset("Geometry");
+            const uint32 Output = Local->GetOffset("ReturnValue");
+            const int32 Bytes = Geometry->GetPropertiesSize() - (int32)Result;
+            if (Result <= 0x100 && Input <= 0x100 && Output <= 0x100 && Bytes > 0 && Bytes <= 0x80)
+            {
+                Overlay.Object->ProcessEvent((UFunction*)Geometry, Found);
+                memcpy(Ask + Input, Found + Result, Bytes);
+                Library->ProcessEvent((UFunction*)Local, Ask);
+                BoxHeight = *(const float*)(Ask + Output + 4);
+            }
         }
     }
-
-    // The overlay to draw in: the mini map's own root, itself, or what it sits in.
-    UObject* Overlay = HeldObject(HeldObject(Map, "WidgetTree"), "RootWidget");
-    if (!IsOverlay(Overlay))
-        Overlay = IsOverlay(Map) ? Map : HeldObject(HeldObject(Map, "Slot"), "Parent");
-
-    const float Width = IsOverlay(Overlay) ? WidthOf(Overlay) : 0.f;
-    if (!HealthText || Width < 50.f)
-    {
-        static bool bReported = false;
-        if (!bReported)
-        {
-            bReported = true;
-            TellServer(std::wstring(L"compass waiting: healthText=") + (HealthText ? L"1" : L"0") +
-                L" width=" + std::to_wstring((int)Width) + L" minimap widgets:" + Seen);
-        }
+    if (BoxHeight < 50.f)
         return;
-    }
 
-    UObject* Image = AddLayer(Overlay, 0.f);
-    if (!Image)
-        return;
-    Tabs = Image;
-    TabsIndex = Image->Index;
-    SetPicture(Image, "SetBrushFromTextureDynamic", GCompassPicture.Picture);
-    if (auto Function = Image->GetFunction("SetRenderScale"))
+    const float Width = MapSize[0];
+    const float X = MapAt[0] + Width / 2.f - (BoxAt[0] + BoxSize[0] / 2.f);
+    const float Y = MapAt[1] + Width / 2.f - (BoxAt[1] + BoxHeight / 2.f);
+
+    MoveBy(Tabs.Object, X, Y);
+    if (auto Function = Tabs.Object->GetFunction("SetRenderScale"))
     {
-        float Scale[2] = { 1.f + 2.f * CompassTabDepth, 1.f + 2.f * CompassTabDepth };
-        Image->ProcessEvent((UFunction*)Function, Scale);
+        const float Whole = Width * (1.f + 2.f * CompassTabDepth);
+        float Scale[2] = { Whole / BoxSize[0], Whole / BoxHeight };
+        Tabs.Object->ProcessEvent((UFunction*)Function, Scale);
     }
-    SetShown(Image, true);
+    for (int n = 0; n < 4; n++)
+        if (Letters[n].Alive())
+            MoveBy(Letters[n].Object, X + Spot[n][0] * Width, Y + Spot[n][1] * Width);
+}
 
-    AddLetter(Overlay, HealthText, L"N", 0.000f, -0.536f, Width);
-    AddLetter(Overlay, HealthText, L"S", 0.000f, 0.542f, Width);
-    AddLetter(Overlay, HealthText, L"W", -0.548f, 0.006f, Width);
-    AddLetter(Overlay, HealthText, L"E", 0.515f, 0.014f, Width);
+// The client fires the gun, so it needs the same stats as the server.
+static void NocturnoTick(ULONGLONG Now)
+{
+    static ULONGLONG LastRun = 0;
+    if (Now - LastRun < 1000 || !LocalController() || !TakeScanTurn(Now))
+        return;
+    LastRun = Now;
+
+    const UObject* Gun = (const UObject*)TUObjectArray::FindObject(Nocturno::kName);
+    if (Gun)
+        Nocturno::Apply(Gun, (const UObject*)TUObjectArray::FindObject(Nocturno::kBaseName));
 }
 
 static void GameThreadTick()
@@ -4217,6 +4467,7 @@ static void GameThreadTick()
         RunStep(16, L"MapArrowTick", MapArrowTick, Now);
         RunStep(17, L"HotbarGradientTick", HotbarGradientTick, Now);
         RunStep(18, L"CompassTick", CompassTick, Now);
+        RunStep(19, L"NocturnoTick", NocturnoTick, Now);
         GTickStage = 6;
     }
 

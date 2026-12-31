@@ -14,6 +14,7 @@
 #include <unordered_set>
 #include "../Public/MapServer.h"
 #include <fstream>
+#include <random>
 #include <cmath>
 #include <algorithm>
 #include "../Public/GameOptions.h"
@@ -1803,7 +1804,7 @@ static bool GPerfectAim = false;                // spread is zeroed for a steady
 
 // What happened, shown on the first line of the F3 HUD list.
 static int GSpreadGuns = 0, GSpreadWritten = 0, GSpreadBad = 0;
-static int GStepFaults[20] = {};
+static int GStepFaults[21] = {};
 static int GMapFunction = 0, GMapLoaded = 0, GMapMaterials = 0;   // for the F3 list
 
 // A gun's link to its row in a stats table.
@@ -1812,6 +1813,21 @@ struct FGunStatsLink
     const UObject* DataTable;
     FName RowName;
 };
+
+// How much wider the semi-auto shotgun's hip fire (and so its crosshair) is. A number in shotgun_spread.txt
+// on the desktop replaces it within a few seconds, so it can be tried without rebuilding.
+static float GSemiShotgunWider = 1.8f;
+static void ReadShotgunSpread()
+{
+    wchar_t Home[MAX_PATH] = {};
+    const DWORD Length = GetEnvironmentVariableW(L"USERPROFILE", Home, MAX_PATH);
+    if (!Length || Length >= MAX_PATH)
+        return;
+    std::ifstream File(std::wstring(Home) + L"\\Desktop\\shotgun_spread.txt");
+    float Chosen = 0.f;
+    if (File >> Chosen && Chosen >= 0.5f && Chosen <= 5.f)
+        GSemiShotgunWider = Chosen;
+}
 
 // Widens one gun's spread, in the stats row that the gun itself points to.
 static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset, uint32 AimOffset,
@@ -1866,6 +1882,9 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
     // "Shotgun_Standard" is the pump shotgun.
     if (std::string(RowName.c_str()).find("Shotgun_Standard") != std::string::npos)
         Wider /= kPumpAccuracyKept;
+    const bool bSemiShotgun = std::string(RowName.c_str()).find("Shotgun_SemiAuto") != std::string::npos;
+    if (bSemiShotgun)
+        Wider *= GSemiShotgunWider;
 
     auto Write = [&](float* Field, float Stock, float Target)
     {
@@ -1887,7 +1906,8 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
         {
             auto AimDone = Values.find(Aim);
             const float AimNormal = (AimDone != Values.end() && AimDone->second.second == *Aim) ? AimDone->second.first : *Aim;
-            Write(Aim, AimNormal, AimNormal * kHipAccuracyKept);
+            // Aiming multiplies the hip value, so the shotgun's extra width is taken out again here.
+            Write(Aim, AimNormal, AimNormal * kHipAccuracyKept / (bSemiShotgun ? GSemiShotgunWider : 1.f));
         }
     }
 }
@@ -1927,6 +1947,7 @@ static void ApplyWeaponSpread()
 
     int Changed = 0;
     GSpreadGuns = 0;
+    ReadShotgunSpread();
 
     for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"ItemDefinition"); }))
     {
@@ -3287,7 +3308,7 @@ static void RunStep(int Index, const wchar_t* Name, void (*Step)(ULONGLONG), ULO
 
     // A step that keeps crashing rests for 30 seconds and is then tried again, so that a few crashes
     // (while a map is loading, say) do not switch an option off until the game is restarted.
-    static ULONGLONG RestUntil[20] = {};
+    static ULONGLONG RestUntil[21] = {};
     if (Now < RestUntil[Index] || !StepFaulted(Step, Now))
         return;
     if (Faults[Index] >= 2)
@@ -4054,6 +4075,12 @@ static void HotbarAmmoLayout(const std::vector<UObject*>& Materials)
     if (Resource == (uint32)-1 || Materials.empty())
         return;
 
+    // This goes through every picture and text on screen, so only once a second.
+    static ULONGLONG LastLayout = 0;
+    if (GetTickCount64() - LastLayout < 1000)
+        return;
+    LastLayout = GetTickCount64();
+
     // The item cards are the widgets that draw one of the card materials.
     std::unordered_set<const UObject*> Cards, Wanted(Materials.begin(), Materials.end());
     std::vector<UObject*> Rows, Texts;
@@ -4151,7 +4178,7 @@ static void HotbarGradientTick(ULONGLONG Now)
     static std::unordered_set<const UObject*> Ours;
     static bool bFailed = false;
 
-    if (bFailed || Now - LastRun < 250 || !LocalController())
+    if (bFailed || Now - LastRun < 400 || !LocalController())
         return;
     LastRun = Now;
     ReadCardScale();
@@ -4191,8 +4218,7 @@ static void HotbarGradientTick(ULONGLONG Now)
     {
         const int32 Textures = ReflectedOffset(Material, "TextureParameterValues");
         const int32 Vectors = ReflectedOffset(Material, "VectorParameterValues");
-        auto Set = (UFunction*)Material->GetFunction("SetTextureParameterValue");
-        if (Textures < 0 || Vectors < 0 || !Set)
+        if (Textures < 0 || Vectors < 0)
             continue;
 
         uint8* Data = *(uint8**)((const uint8*)Material + Textures);
@@ -4228,6 +4254,9 @@ static void HotbarGradientTick(ULONGLONG Now)
             Ours.insert(Picture);
         }
 
+        auto Set = (UFunction*)Material->GetFunction("SetTextureParameterValue");
+        if (!Set)
+            continue;
         alignas(16) uint8 Params[0x200] = {};
         if (PutParam(Params, Set, "ParameterName", IconEntry, sizeof(FName)) && PutParam(Params, Set, "Value", &Picture, 8))
             Material->ProcessEvent(Set, Params);
@@ -4400,7 +4429,8 @@ static void CompassTick(ULONGLONG Now)
     static ULONGLONG LastRun = 0, LastScan = 0;
     static FPart Overlay, Container, Frame, Tabs, Letters[4], Row[3];
     // Where each letter sits from the middle of the map, as a fraction of its width.
-    static constexpr float Spot[4][2] = { { 0.000f, -0.536f }, { 0.000f, 0.542f }, { -0.548f, 0.006f }, { 0.515f, 0.014f } };
+    // The middle of each tab in the compass picture, in map widths from the middle of the map.
+    static constexpr float Spot[4][2] = { { 0.000f, -0.544f }, { 0.000f, 0.544f }, { -0.544f, 0.000f }, { 0.544f, 0.000f } };
     static const wchar_t* const Names[4] = { L"N", L"S", L"W", L"E" };
 
     if (Now - LastRun < 250 || !LocalController() || !FetchIcon(GCompassPicture, Now))
@@ -4522,6 +4552,122 @@ static void CompassTick(ULONGLONG Now)
             MoveBy(Letters[n].Object, X + Spot[n][0] * Width, Y + Spot[n][1] * Width);
 }
 
+// The small, faint line of letters and numbers above your name. Made up once each time the game starts.
+static void MatchIdTick(ULONGLONG Now)
+{
+    static ULONGLONG LastRun = 0, LastMade = 0;
+    static UObject* Text = nullptr;
+    static UObject* Parent = nullptr;
+    static int32 TextIndex = -1, ParentIndex = -1, NameIndex = -1;
+
+    if (Now - LastRun < 250 || !LocalController() || !GPanelName.Alive())
+        return;
+    LastRun = Now;
+    UObject* Name = (UObject*)GPanelName.Object;
+
+    if (!StillThere(Text, TextIndex) || !StillThere(Parent, ParentIndex) || NameIndex != Name->Index)
+    {
+        if (Now - LastMade < 2000 || !TakeScanTurn(Now))
+            return;
+        LastMade = Now;
+
+        // The health number's font, to start from.
+        const UObject* HealthText = nullptr;
+        for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"TextBlock"); }))
+        {
+            auto Object = (UObject*)Item;
+            if (!Object || Object->IsDefaultObject() || WideObjectName((const UObject*)Object) != L"TextCurrentStat")
+                continue;
+            bool bLive = false;
+            int Depth = 0;
+            if (!PathWithin((const UObject*)Object, L"HitPointBarHealth", bLive, Depth).empty() && bLive)
+                HealthText = (const UObject*)Object;
+        }
+
+        // The nearest overlay around the name, going out through the widgets that hold it.
+        UObject* Overlay = nullptr;
+        UObject* At = Name;
+        for (int n = 0; At && n < 40 && !Overlay; n++)
+        {
+            UObject* Up = HeldObject(HeldObject(At, "Slot"), "Parent");
+            if (!Up)   // the top of one widget: carry on from the widget itself
+                At = At->Outer ? (UObject*)((UObject*)At->Outer)->Outer : nullptr;
+            else if (IsOverlay(Up))
+                Overlay = Up;
+            else
+                At = Up;
+        }
+        if (!HealthText || !Overlay)
+            return;
+
+        if (StillThere(Text, TextIndex))
+            SetShown(Text, false);
+        Text = AddAmmoText(Overlay, HealthText);
+        if (!Text)
+            return;
+        Parent = Overlay;
+        TextIndex = Text->Index;
+        ParentIndex = Parent->Index;
+        NameIndex = Name->Index;
+
+        UObject* Slot = HeldObject(Text, "Slot");
+        uint8 Start = 1;   // left, top
+        float None[4] = {};
+        if (Slot)
+        {
+            if (auto Function = Slot->GetFunction("SetHorizontalAlignment"))
+                Slot->ProcessEvent((UFunction*)Function, &Start);
+            if (auto Function = Slot->GetFunction("SetVerticalAlignment"))
+                Slot->ProcessEvent((UFunction*)Function, &Start);
+            if (auto Function = Slot->GetFunction("SetPadding"))
+                Slot->ProcessEvent((UFunction*)Function, None);
+        }
+
+        static std::wstring Id;
+        if (Id.empty())
+        {
+            std::random_device Random;
+            for (int n = 0; n < 32; n++)
+                Id += L"0123456789abcdef"[Random() % 16];
+        }
+        FText Shown = MakeText(Id);
+        if (auto Function = Text->GetFunction("SetText"))
+            Text->ProcessEvent((UFunction*)Function, &Shown);
+
+        // Small, regular weight and no outline.
+        static auto Info = FindStruct("SlateFontInfo");
+        const int32 FontOffset = ReflectedOffset(HealthText, "Font");
+        const int32 Size = Info ? Info->GetPropertiesSize() : 0;
+        const uint32 SizeAt = Info ? Info->GetOffset("Size") : (uint32)-1;
+        const uint32 FaceAt = Info ? Info->GetOffset("TypefaceFontName") : (uint32)-1;
+        alignas(16) uint8 Font[0x200] = {};
+        if (FontOffset >= 0 && Size > 0 && Size <= (int32)sizeof(Font) && SizeAt != (uint32)-1)
+        {
+            memcpy(Font, (const uint8*)HealthText + FontOffset, Size);
+            *(int32*)(Font + SizeAt) = 11;
+            if (FaceAt != (uint32)-1)
+            {
+                const FName Regular = FName(L"Regular");
+                memcpy(Font + FaceAt, &Regular, sizeof(FName));
+            }
+            if (auto Function = Text->GetFunction("SetFont"))
+                Text->ProcessEvent((UFunction*)Function, Font);
+        }
+        if (auto Function = Text->GetFunction("SetRenderOpacity"))
+        {
+            float Faint = 0.35f;
+            Text->ProcessEvent((UFunction*)Function, &Faint);
+        }
+        SetShown(Text, true);
+    }
+
+    // Just above the name, wherever that is.
+    float NameAt[2] = { -1.f, -1.f }, NameSize[2], BoxAt[2] = { -1.f, -1.f }, BoxSize[2];
+    Measure(Name, NameAt, NameSize);
+    Measure(Parent, BoxAt, BoxSize);
+    MoveBy(Text, NameAt[0] - BoxAt[0], NameAt[1] - BoxAt[1] - 15.f);
+}
+
 // The client fires the gun, so it needs the same stats as the server.
 static void NocturnoTick(ULONGLONG Now)
 {
@@ -4596,6 +4742,7 @@ static void GameThreadTick()
         RunStep(17, L"HotbarGradientTick", HotbarGradientTick, Now);
         RunStep(18, L"CompassTick", CompassTick, Now);
         RunStep(19, L"NocturnoTick", NocturnoTick, Now);
+        RunStep(20, L"MatchIdTick", MatchIdTick, Now);
         GTickStage = 6;
     }
 

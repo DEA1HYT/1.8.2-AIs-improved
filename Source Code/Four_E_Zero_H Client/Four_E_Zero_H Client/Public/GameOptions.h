@@ -19,6 +19,7 @@ namespace GameOptions
     inline std::atomic<int> EditHoldMs{ 0 };
     inline std::atomic<bool> bBuilderPro{ false };
     inline std::atomic<bool> bAutoMaterial{ false };
+    inline std::atomic<bool> bHud16{ true };
     inline std::atomic<bool> bTurboBuild{ false };   // also toggled by F7
     inline std::atomic<int> EditButton{ 0 };         // index into EditButtons
     inline std::atomic<int> Potato{ 0 };             // potato graphics, 0 (off) to 15 (worst)
@@ -63,6 +64,8 @@ namespace GameOptions
     inline std::atomic<ULONGLONG> TapUntil{ 0 };     // a short edit-button press is handed back to the game
     inline std::atomic<WORD> TapButton{ 0 };
 
+    inline std::atomic<bool> bInCombat{ false };    // Builder Pro, weapons out, no menu; written by the game thread
+
     // Which device the player touched last. Any keyboard or mouse input switches the game out of
     // controller mode, so none may be sent while this is true.
     inline std::atomic<bool> bOnPad{ false };
@@ -96,16 +99,28 @@ namespace GameOptions
             return Result;
 
         auto& Game = Pad->Gamepad;
-        static bool bLT = false, bRT = false, bLB = false, bRB = false, bEdit = false;
+        static bool bLT = false, bRT = false, bLB = false, bRB = false, bEdit = false, bY = false, bR3 = false;
         const bool bBuild = bBuilderPro && bInBuild;
+        const bool bCombat = bBuilderPro && bInCombat;
+        const bool bCrouch = (Game.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;   // read before it is hidden
 
         if (Hide(bBuild, Game.bLeftTrigger > 0, bLT)) Game.bLeftTrigger = 0;
         if (Hide(bBuild, Game.bRightTrigger > 0, bRT)) Game.bRightTrigger = 0;
-        if (Hide(bBuild, (Game.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, bLB)) Game.wButtons &= ~XINPUT_GAMEPAD_LEFT_SHOULDER;
-        if (Hide(bBuild, (Game.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, bRB)) Game.wButtons &= ~XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        if (Hide(bBuild || bCombat, (Game.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, bLB)) Game.wButtons &= ~XINPUT_GAMEPAD_LEFT_SHOULDER;
+        if (Hide(bBuild || bCombat, (Game.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, bRB)) Game.wButtons &= ~XINPUT_GAMEPAD_RIGHT_SHOULDER;
 
         const WORD Edit = EditButtons[EditButton];
+        // Builder Pro's Y goes to the pickaxe, so the game must not also cycle the build pieces with it.
+        if (Hide((bBuild || bCombat) && Edit != XINPUT_GAMEPAD_Y, (Game.wButtons & XINPUT_GAMEPAD_Y) != 0, bY)) Game.wButtons &= ~XINPUT_GAMEPAD_Y;
         if (Hide(bOwnEdit, (Game.wButtons & Edit) != 0, bEdit)) Game.wButtons &= ~Edit;
+
+        // Crouch is on R3, as in modern Builder Pro. The game's own crouch button is LB, so send it that.
+        if (Hide(bCombat && Edit != XINPUT_GAMEPAD_RIGHT_THUMB, bCrouch, bR3))
+        {
+            Game.wButtons &= ~XINPUT_GAMEPAD_RIGHT_THUMB;
+            if (bCrouch)
+                Game.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        }
 
         if (GetTickCount64() < TapUntil)
             Game.wButtons |= TapButton;
@@ -165,6 +180,7 @@ namespace GameOptions
         EditHoldMs = Read(L"EditHoldMs");
         bBuilderPro = Read(L"BuilderPro") != 0;
         bAutoMaterial = Read(L"AutoMaterial") != 0;
+        bHud16 = GetPrivateProfileIntW(L"Options", L"Hud16", 1, Path.c_str()) != 0;
         bTurboBuild = Read(L"TurboBuild") != 0;
         const int PotatoPick = Read(L"Potato");
         Potato = (PotatoPick >= 0 && PotatoPick <= 15) ? PotatoPick : 0;
@@ -186,6 +202,7 @@ namespace GameOptions
         Write(L"BuilderPro", bBuilderPro);
         Write(L"EditButton", EditButton);
         Write(L"AutoMaterial", bAutoMaterial);
+        Write(L"Hud16", bHud16);
         Write(L"TurboBuild", bTurboBuild);
         Write(L"Potato", Potato);
     }
@@ -287,6 +304,7 @@ namespace GameOptions
             else if (Id == 8) RunAimDump();
             else if (Id == 9) bAutoMaterial = Checked();
             else if (Id == 10) bTurboBuild = Checked();
+            else if (Id == 14) bHud16 = Checked();
             else if (Id == 13 && HIWORD(WParam) == CBN_SELCHANGE)
             {
                 const int Picked = (int)SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
@@ -328,7 +346,7 @@ namespace GameOptions
         RegisterClassW(&Class);
 
         Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F3)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 100, 300, 488, nullptr, nullptr, Class.hInstance, nullptr);
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 100, 300, 520, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
 
@@ -370,6 +388,8 @@ namespace GameOptions
             SendMessageW(Levels, CB_ADDSTRING, 0, (LPARAM)Item.c_str());
         }
         SendMessageW(Levels, CB_SETCURSEL, Potato, 0);
+
+        Box(L"1.6 HUD", 428, 14, bHud16);
 
         HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 208, 160, 4);
         int Selected = 0;

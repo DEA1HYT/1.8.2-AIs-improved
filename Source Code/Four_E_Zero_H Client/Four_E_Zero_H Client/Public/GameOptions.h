@@ -5,6 +5,7 @@
 #include <string>
 #include <Xinput.h>
 #include <shlobj.h>
+#include "DualSense.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -76,10 +77,50 @@ namespace GameOptions
     using FGetPad = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
     inline FGetPad GetPadOG = nullptr;
 
+    // An Xbox pad or a DualSense, as the first player's controller. With both, the one in use wins.
+    inline DWORD ReadAny(DWORD User, XINPUT_STATE* Pad)
+    {
+        const DWORD Result = GetPadOG ? GetPadOG(User, Pad) : XInputGetState(User, Pad);
+        XINPUT_STATE Sony{};
+        if (User != 0 || !Pad || !DualSense::Read(Sony))
+            return Result;
+
+        const auto& G = Sony.Gamepad;
+        auto Pushed = [](SHORT Axis) { return Axis > 12000 || Axis < -12000; };
+        const bool bUsed = G.wButtons || G.bLeftTrigger > 40 || G.bRightTrigger > 40 || Pushed(G.sThumbLX) ||
+            Pushed(G.sThumbLY) || Pushed(G.sThumbRX) || Pushed(G.sThumbRY);
+        static bool bSonyLast = false;
+        if (bUsed)
+            bSonyLast = true;
+        else if (Result == ERROR_SUCCESS && (Pad->Gamepad.wButtons || Pad->Gamepad.bLeftTrigger > 40 || Pad->Gamepad.bRightTrigger > 40))
+            bSonyLast = false;
+
+        if (Result != ERROR_SUCCESS || bSonyLast)
+        {
+            *Pad = Sony;
+            return ERROR_SUCCESS;
+        }
+        return Result;
+    }
+
     // The real pad, without the Builder Pro filtering.
     inline bool ReadPad(XINPUT_STATE& Pad)
     {
-        return (GetPadOG ? GetPadOG(0, &Pad) : XInputGetState(0, &Pad)) == ERROR_SUCCESS;
+        return ReadAny(0, &Pad) == ERROR_SUCCESS;
+    }
+
+    using FSetPad = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
+    inline FSetPad SetPadOG = nullptr;
+
+    inline DWORD WINAPI SetPadHook(DWORD User, XINPUT_VIBRATION* Motors)
+    {
+        const DWORD Result = SetPadOG(User, Motors);
+        XINPUT_STATE Sony{};
+        if (User != 0 || !Motors || !DualSense::Read(Sony))
+            return Result;
+
+        DualSense::Rumble = (WORD)((Motors->wLeftMotorSpeed & 0xFF00) | (Motors->wRightMotorSpeed >> 8));
+        return ERROR_SUCCESS;
     }
 
     // Keeps a control away from the game while we own it, and until it is let go afterwards,
@@ -94,7 +135,7 @@ namespace GameOptions
     // Our controller layout: the game never sees the controls that we act on ourselves.
     inline DWORD WINAPI GetPadHook(DWORD User, XINPUT_STATE* Pad)
     {
-        const DWORD Result = GetPadOG(User, Pad);
+        const DWORD Result = ReadAny(User, Pad);
         if (Result != ERROR_SUCCESS || !Pad || User != 0)
             return Result;
 
@@ -149,6 +190,10 @@ namespace GameOptions
         bDone = true;
         if (auto Target = (void*)GetProcAddress(Module, "XInputGetState"))
             Hooking::Hook(Target, (void*)GetPadHook, GetPadOG);
+        if (auto Target = (void*)GetProcAddress(Module, "XInputSetState"))
+            Hooking::Hook(Target, (void*)SetPadHook, SetPadOG);
+
+        DualSense::Start();
     }
 
     inline constexpr int HoldChoices[] = { 0, 100, 200, 300, 500 };

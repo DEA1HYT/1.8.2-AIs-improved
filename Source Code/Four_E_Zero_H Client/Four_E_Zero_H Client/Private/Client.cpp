@@ -9,6 +9,7 @@
 #include <vector>
 #include <cwctype>
 #include <map>
+#include <functional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -966,6 +967,17 @@ static bool TakeScanTurn(ULONGLONG Now)
 {
     static ULONGLONG Last = 0;
     if (Now - Last < 150)
+        return false;
+    Last = Now;
+    return true;
+}
+
+// Lobby widgets are refreshed on the client tick instead of waiting behind the
+// slower background scans used by other features. One lobby scan per ~16 ms.
+static bool TakeLobbyScanTurn(ULONGLONG Now)
+{
+    static ULONGLONG Last = 0;
+    if (Now - Last < 16)
         return false;
     Last = Now;
     return true;
@@ -2900,6 +2912,142 @@ static float ImageWidth(const UObject* Widget)
     return Offset >= 0 && Size != (uint32)-1 ? GetFromOffset<float>(Widget, (uint32)Offset + Size) : 0.f;
 }
 
+// ---- undo list for the 1.6 HUD, so it can be switched off mid match ----
+static bool StillThere(const UObject* Object, int32 Index);
+static void SetShown(UObject* Widget, bool bShown);
+static UObject* ObjectAt(const UObject* Object, const char* Property);
+static std::vector<UObject*> ChildrenOf(UObject* Panel);
+
+struct FUndo { UObject* Object; int32 Index; std::string Key; std::function<void(UObject*)> Back; };
+static std::vector<FUndo> GUndo;
+static std::map<std::pair<const UObject*, std::string>, size_t> GUndoAt;
+static const UObject* GNamePlaced = nullptr;
+
+// Only the first value seen is the game's own. bNewest is for values the game itself changes.
+static void Remember(UObject* Object, const std::string& Key, std::function<void(UObject*)> Back, bool bNewest = false)
+{
+    if (!Object)
+        return;
+    const auto At = std::make_pair((const UObject*)Object, Key);
+    auto Found = GUndoAt.find(At);
+    if (Found != GUndoAt.end() && GUndo[Found->second].Index == Object->Index)
+    {
+        if (bNewest)
+            GUndo[Found->second].Back = Back;
+        return;
+    }
+    GUndoAt[At] = GUndo.size();
+    GUndo.push_back({ Object, Object->Index, Key, Back });
+}
+
+// Saves a property's bytes, to be handed back to its setter.
+static void KeepProperty(UObject* Object, const char* Property, const char* Setter, int32 Size)
+{
+    const int32 Offset = ReflectedOffset(Object, Property);
+    if (Offset < 0 || Size <= 0 || Size > 0x100)
+        return;
+    std::vector<uint8> Old((uint8*)Object + Offset, (uint8*)Object + Offset + Size);
+    const std::string Name = Setter;
+    Remember(Object, Name, [Old, Name](UObject* O)
+        {
+            if (auto F = O->GetFunction(Name.c_str()))
+            {
+                alignas(16) uint8 Params[0x200] = {};
+                memcpy(Params, Old.data(), Old.size());
+                O->ProcessEvent((UFunction*)F, Params);
+            }
+        });
+}
+
+static void KeepVisibility(UObject* W) { KeepProperty(W, "Visibility", "SetVisibility", 1); }
+static void KeepOpacity(UObject* W) { KeepProperty(W, "RenderOpacity", "SetRenderOpacity", 4); }
+static void KeepTranslation(UObject* W) { KeepProperty(W, "RenderTransform", "SetRenderTranslation", 8); }
+
+static void KeepFontAndShadow(UObject* W)
+{
+    static auto Info = FindStruct("SlateFontInfo");
+    if (Info)
+        KeepProperty(W, "Font", "SetFont", Info->GetPropertiesSize());
+    KeepProperty(W, "ShadowColorAndOpacity", "SetShadowColorAndOpacity", 16);
+}
+
+static void KeepWords(UObject* W)
+{
+    const int32 Offset = ReflectedOffset(W, "Text");
+    if (Offset < 0)
+        return;
+    const std::wstring Old = TextToWide(GetFromOffset<FText>((const UObject*)W, (uint32)Offset));
+    Remember(W, "Text", [Old](UObject* O)
+        {
+            FText Text = MakeText(Old.c_str());
+            if (auto F = O->GetFunction("SetText"))
+                O->ProcessEvent((UFunction*)F, &Text);
+        });
+}
+
+// A row's children in order, with each one's slot settings.
+static void KeepRow(UObject* Row)
+{
+    static const char* const Property[4] = { "Padding", "Size", "HorizontalAlignment", "VerticalAlignment" };
+    static const char* const Setter[4] = { "SetPadding", "SetSize", "SetHorizontalAlignment", "SetVerticalAlignment" };
+    static const int Bytes[4] = { 16, 8, 1, 1 };
+    struct FChild { UObject* Widget; int32 Index; uint8 Value[4][16]; };
+    std::vector<FChild> Old;
+    for (UObject* Child : ChildrenOf(Row))
+    {
+        FChild C{ Child, Child->Index, {} };
+        UObject* Slot = ObjectAt(Child, "Slot");
+        for (int i = 0; Slot && i < 4; i++)
+        {
+            const int32 At = ReflectedOffset(Slot, Property[i]);
+            if (At >= 0)
+                memcpy(C.Value[i], (uint8*)Slot + At, Bytes[i]);
+        }
+        Old.push_back(C);
+    }
+    Remember(Row, "Row", [Old](UObject* O)
+        {
+            auto Add = O->GetFunction("AddChildToHorizontalBox");
+            if (!Add)
+                return;
+            for (const FChild& C : Old)
+                if (StillThere(C.Widget, C.Index))
+                    if (auto F = C.Widget->GetFunction("RemoveFromParent"))
+                    {
+                        uint8 None[0x10] = {};
+                        C.Widget->ProcessEvent((UFunction*)F, None);
+                    }
+            for (const FChild& C : Old)
+            {
+                if (!StillThere(C.Widget, C.Index))
+                    continue;
+                struct { UObject* Content; UObject* Slot; } Put{ C.Widget, nullptr };
+                O->ProcessEvent((UFunction*)Add, &Put);
+                for (int i = 0; Put.Slot && i < 4; i++)
+                    if (auto F = Put.Slot->GetFunction(Setter[i]))
+                    {
+                        alignas(16) uint8 Params[0x40] = {};
+                        memcpy(Params, C.Value[i], Bytes[i]);
+                        Put.Slot->ProcessEvent((UFunction*)F, Params);
+                    }
+            }
+        });
+}
+
+// Runs on the game thread while the switch is off.
+static void HudRestoreTick(ULONGLONG)
+{
+    while (!GUndo.empty())
+    {
+        FUndo Last = GUndo.back();
+        GUndo.pop_back();   // first, so one bad entry cannot be retried for ever
+        if (StillThere(Last.Object, Last.Index))
+            Last.Back(Last.Object);
+    }
+    GUndoAt.clear();
+    GNamePlaced = nullptr;
+}
+
 // Hides the white tip at the end of your health and shield fill. In the HUD it is the size box named
 // SizeBoxHighlight inside each bar; hiding the box hides whatever it draws.
 static void RemoveBarTips()
@@ -2920,6 +3068,8 @@ static void RemoveBarTips()
         if (!bBar || !bLocal)
             continue;
 
+        KeepOpacity((UObject*)Object);
+        KeepVisibility((UObject*)Object);
         // Applied every time, because the HUD may show the part again.
         if (auto Function = ((UObject*)Object)->GetFunction("SetRenderOpacity"))
         {
@@ -2978,6 +3128,13 @@ static void LongHealthBarsTick()
         if (Found != Applied.end() && Found->second == Width)
             continue;
 
+        const float Original = Width;
+        Remember((UObject*)Object, "Width", [Original](UObject* O)
+            {
+                float Back = Original;
+                if (auto F = O->GetFunction(Original > 0.f ? "SetWidthOverride" : "ClearWidthOverride"))
+                    O->ProcessEvent((UFunction*)F, &Back);
+            });
         // 503 covers a box that had no width of its own yet.
         float Wanted = Width > 0.f ? Width * kScale : 503.f;
         ((UObject*)Object)->ProcessEvent((UFunction*)Function, &Wanted);
@@ -3002,15 +3159,40 @@ static std::vector<FPanelPart> GPanelHidden;
 static FPanelPart GPanelName;
 static std::vector<FPanelPart> GPanelSmallName;   // the small gray copy of your name, which shows the ID instead
 
-// Made up once each time the game starts.
-static const std::wstring& MatchId()
+// Your player ID: made up the first time, then read back from a file on this PC.
+static const std::wstring& PlayerId()
 {
     static std::wstring Id;
-    if (Id.empty())
+    if (!Id.empty())
+        return Id;
+
+    std::wstring Path;
+    wchar_t Folder[MAX_PATH] = {};
+    const DWORD Length = GetEnvironmentVariableW(L"LOCALAPPDATA", Folder, MAX_PATH);
+    if (Length && Length < MAX_PATH)
+        Path = std::wstring(Folder) + L"\\FourEZeroH_player_id.txt";
+
+    if (!Path.empty())
     {
-        std::random_device Random;
-        for (int n = 0; n < 32; n++)
-            Id += L"0123456789abcdef"[Random() % 16];
+        std::ifstream File(Path);
+        std::string Saved;
+        if (File >> Saved && Saved.size() == 32 && Saved.find_first_not_of("0123456789abcdef") == std::string::npos)
+        {
+            Id.assign(Saved.begin(), Saved.end());
+            return Id;
+        }
+    }
+
+    std::random_device Random;
+    std::string Made;
+    for (int n = 0; n < 32; n++)
+        Made += "0123456789abcdef"[Random() % 16];
+    Id.assign(Made.begin(), Made.end());
+
+    if (!Path.empty())
+    {
+        std::ofstream File(Path, std::ios::trunc);
+        File << Made;
     }
     return Id;
 }
@@ -3019,16 +3201,16 @@ static const std::wstring& MatchId()
 // Where the HUD lays the box out isn't known, so this measures where it is and moves it by the difference.
 static void PlaceName(UObject* TextBlock)
 {
-    static const UObject* Placed = nullptr;
     static float By[2] = { -36.f, -20.f };
 
     auto Move = TextBlock->GetFunction("SetRenderTranslation");
     if (!Move)
         return;
 
-    if (TextBlock != Placed)
+    KeepTranslation(TextBlock);
+    if (TextBlock != GNamePlaced)
     {
-        Placed = TextBlock;
+        GNamePlaced = TextBlock;
         By[0] = -36.f;
         By[1] = -20.f;
         TextBlock->ProcessEvent((UFunction*)Move, By);
@@ -3162,6 +3344,97 @@ static void SetBurbankFont(UObject* TextBlock)
     TextBlock->ProcessEvent((UFunction*)Function, Params);
 }
 
+// The player ID: the Burbank font, in a style that is not Burbank Big. The game keeps both inside one
+// font called "Burbank", so this looks through its styles and picks one by name.
+static void SetIdFont(UObject* TextBlock)
+{
+    static UObject* Burbank = nullptr;
+    static uint8 Style[8] = {};
+    static bool bHaveStyle = false, bTold = false;
+    static ULONGLONG LastSearch = 0;
+    const ULONGLONG Now = GetTickCount64();
+
+    if (!Burbank && (!LastSearch || Now - LastSearch >= 2000) && TakeScanTurn(Now))
+    {
+        LastSearch = Now;
+        for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Font"); }))
+        {
+            auto Object = (UObject*)Item;
+            if (Object && Object->Class && WideObjectName((const UObject*)Object) == L"Burbank" &&
+                WideObjectName((const UObject*)Object->Class) == L"Font")
+                Burbank = Object;
+        }
+    }
+
+    static auto Info = FindStruct("SlateFontInfo");
+    static auto Composite = FindStruct("CompositeFont");
+    static auto Typeface = FindStruct("Typeface");
+    static auto Entry = FindStruct("TypefaceEntry");
+    if (!Burbank || !Info || !Composite || !Typeface || !Entry)
+        return;
+
+    if (!bHaveStyle && !bTold)
+    {
+        const int32 FontAt = ReflectedOffset(Burbank, "CompositeFont");
+        const uint32 DefaultAt = Composite->GetOffset("DefaultTypeface");
+        const uint32 ListAt = Typeface->GetOffset("Fonts");
+        const uint32 NameAt = Entry->GetOffset("Name");
+        const int32 Step = Entry->GetPropertiesSize();
+        if (FontAt < 0 || DefaultAt == (uint32)-1 || ListAt == (uint32)-1 || NameAt == (uint32)-1 || Step <= 0)
+            return;
+
+        const uint8* List = (const uint8*)Burbank + FontAt + DefaultAt + ListAt;
+        const uint8* Data = *(const uint8* const*)List;
+        const int32 Num = *(const int32*)(List + 8);
+
+        std::wstring All, Picked;
+        int Best = 0;
+        for (int n = 0; Data && n < Num && n < 32; n++)
+        {
+            const uint8* At = Data + n * Step + NameAt;
+            const auto Narrow = ((FName*)At)->ToString();
+            const std::wstring Name(Narrow.begin(), Narrow.end());
+            All += L" " + Name;
+
+            // "Small" is best, then anything that is not "Big".
+            const std::wstring Low = Lowered(Name);
+            const int Score = Low.find(L"small") != std::wstring::npos ? 2 : Low.find(L"big") == std::wstring::npos ? 1 : 0;
+            if (Score > Best)
+            {
+                Best = Score;
+                Picked = Name;
+                memcpy(Style, At, sizeof(FName));
+                bHaveStyle = true;
+            }
+        }
+
+        bTold = true;
+        TellServer(L"player id font: Burbank has" + All + (bHaveStyle ? L"; using " + Picked : L"; none is non-Big"));
+    }
+
+    const int32 Offset = ReflectedOffset(TextBlock, "Font");
+    auto Function = TextBlock->GetFunction("SetFont");
+    const uint32 FontObject = Info->GetOffset("FontObject");
+    const uint32 FontMaterial = Info->GetOffset("FontMaterial");
+    const uint32 Face = Info->GetOffset("TypefaceFontName");
+    const int32 Size = Info->GetPropertiesSize();
+    uint8 Params[0x200] = {};
+    if (!bHaveStyle || Offset < 0 || !Function || FontObject == (uint32)-1 || Face == (uint32)-1 ||
+        Size <= 0 || Size > (int32)sizeof(Params))
+        return;
+
+    // Called often, so leave it alone while it is still right.
+    memcpy(Params, (uint8*)TextBlock + Offset, Size);
+    if (*(UObject**)(Params + FontObject) == Burbank && !memcmp(Params + Face, Style, sizeof(FName)))
+        return;
+
+    *(UObject**)(Params + FontObject) = Burbank;
+    memcpy(Params + Face, Style, sizeof(FName));
+    if (FontMaterial != (uint32)-1)
+        *(UObject**)(Params + FontMaterial) = nullptr;
+    TextBlock->ProcessEvent((UFunction*)Function, Params);
+}
+
 // The names of everyone else whose team number is yours, one per line.
 static std::wstring TeammateNames(const UObject* PlayerState)
 {
@@ -3203,6 +3476,7 @@ static void FindNamePanel(const std::wstring& Name)
     // Every part of every entry, with whether it is a picture.
     std::vector<std::pair<const UObject*, std::pair<bool, FPanelPart>>> Parts;
     std::vector<std::pair<const UObject*, FPanelPart>> Copies;   // texts showing your name or the ID
+    std::vector<FPanelPart> PlayerInfoNames;
     bool bKept = false;   // the big name found last time is still there
     const UObject* Panel = nullptr;
     FPanelPart Text;
@@ -3221,12 +3495,19 @@ static void FindNamePanel(const std::wstring& Name)
 
         const UObject* Entry = nullptr;
         bool bLive = false;
+        bool bPlayerInfo = false;   // inside the top-left player info, where the small gray name is
         for (auto Outer = (const UObject*)Object->Outer; Outer; Outer = (const UObject*)Outer->Outer)
         {
             const std::wstring& OuterName = WideObjectName(Outer);
             if (!Entry && OuterName.rfind(L"AthenaTeamMemberInfo_C_", 0) == 0)
                 Entry = Outer;
+            bPlayerInfo |= OuterName.rfind(L"AthenaPlayerInfo_C_", 0) == 0;
             bLive |= OuterName.find(L"FortGameInstance") != std::wstring::npos;
+        }
+        if (bPlayerInfo && bLive && bText && WideObjectName((const UObject*)Object) == L"TextPlayerName")
+        {
+            PlayerInfoNames.push_back({ Object, Object->Index });
+            continue;
         }
         if (!Entry || !bLive)
             continue;
@@ -3240,7 +3521,7 @@ static void FindNamePanel(const std::wstring& Name)
             continue;
 
         const std::wstring Shown = TextToWide(GetFromOffset<FText>(Object, (uint32)Offset));
-        if (Shown == Name || Shown == MatchId())
+        if (Shown == Name || Shown == PlayerId())
             Copies.push_back({ Entry, { Object, Object->Index } });
         const bool bSame = Object == GPanelName.Object && Shown.find(Name) != std::wstring::npos;
         if (!bKept && (bSame || Shown == Name))
@@ -3252,7 +3533,7 @@ static void FindNamePanel(const std::wstring& Name)
     }
 
     GPanelName = Text;
-    GPanelSmallName.clear();
+    GPanelSmallName = PlayerInfoNames;
     for (auto& [Entry, Part] : Copies)
         if (Entry == Panel && Part.Object != Text.Object)
             GPanelSmallName.push_back(Part);
@@ -3298,23 +3579,37 @@ static void NamePanelTick(ULONGLONG Now)
     }
 
     // Applied again and again, because the HUD writes the plain name and shows the bars again.
+    {
+        const std::wstring Plain = Name;
+        Remember(GPanelName.Object, "Text", [Plain](UObject* O)
+            {
+                FText Text = MakeText(Plain.c_str());
+                if (auto F = O->GetFunction("SetText"))
+                    O->ProcessEvent((UFunction*)F, &Text);
+            });
+    }
     if (auto Function = GPanelName.Object->GetFunction("SetText"))
         GPanelName.Object->ProcessEvent((UFunction*)Function, &WantedText);
 
     // Checked every time too, because the HUD can put its own text style back.
+    KeepFontAndShadow(GPanelName.Object);
     SetBurbankFont(GPanelName.Object);
 
-    static FText IdText = MakeText(MatchId());
+    static FText IdText = MakeText(PlayerId());
     for (auto& Part : GPanelSmallName)
         if (Part.Alive())
-            if (auto Function = Part.Object->GetFunction("SetText"))
+            if (KeepWords(Part.Object), KeepFontAndShadow(Part.Object); auto Function = Part.Object->GetFunction("SetText"))
                 Part.Object->ProcessEvent((UFunction*)Function, &IdText);
+    for (auto& Part : GPanelSmallName)
+        if (Part.Alive())
+            SetIdFont((UObject*)Part.Object);
 
     for (auto& Part : GPanelHidden)
     {
         if (!Part.Alive())
             continue;
 
+        KeepVisibility(Part.Object);
         if (auto Function = Part.Object->GetFunction("SetVisibility"))
         {
             uint8 Hidden = 2;
@@ -3783,6 +4078,22 @@ static void PlayerIconTick(ULONGLONG Now)
         if (!bLive)
             continue;
 
+        static auto BrushInfo = FindStruct("SlateBrush");
+        const int32 BrushSize = BrushInfo ? BrushInfo->GetPropertiesSize() : 0;
+        if (BrushSize > 16 && BrushSize <= 0x100)
+        {
+            std::vector<uint8> Old((uint8*)Object + Offset, (uint8*)Object + Offset + BrushSize);
+            memset(Old.data() + BrushSize - 16, 0, 16);   // the cached draw handle
+            Remember(Object, "Brush", [Old](UObject* O)
+                {
+                    if (auto F = O->GetFunction("SetBrush"))
+                    {
+                        alignas(16) uint8 Params[0x200] = {};
+                        memcpy(Params, Old.data(), Old.size());
+                        O->ProcessEvent((UFunction*)F, Params);
+                    }
+                });
+        }
         if (auto Function = Object->GetFunction("SetBrushFromTextureDynamic"))
         {
             struct
@@ -3816,8 +4127,28 @@ static void MapArrowTick(ULONGLONG Now)
         return;
 
     const int32 Offset = ReflectedOffset((const UObject*)Pawn, "MiniMapIconBrush");
-    if (Offset >= 0)
-        *(UObject**)(__int64(Pawn) + Offset + Resource) = GArrowIcon.Picture;
+    if (Offset < 0)
+        return;
+
+    uint8* Brush = (uint8*)Pawn + Offset;
+    UObject*& Shown = *(UObject**)(Brush + Resource);
+    if (Shown == GArrowIcon.Picture)
+        return;
+    Shown = GArrowIcon.Picture;
+
+    // The brush remembers what it last drew, so the white arrow stays on the map until that is cleared too.
+    // It is the last 16 bytes of the brush (not a listed property), so only touch the size we know.
+    static auto Info = FindStruct("SlateBrush");
+    const int32 Size = Info ? Info->GetPropertiesSize() : 0;
+    if (Size == 0x88)
+        memset(Brush + Size - 16, 0, 16);
+
+    static bool bTold = false;
+    if (!bTold)
+    {
+        bTold = true;
+        TellServer(L"map arrow: your icon was set (brush size " + std::to_wstring(Size) + L").");
+    }
 }
 
 // ---- left-to-right rarity backgrounds on the hotbar ----
@@ -4093,6 +4424,7 @@ static UObject* FindInside(UObject* Widget, const wchar_t* ClassName, int Depth 
 // No drop shadow and no outline.
 static void PlainText(UObject* Text)
 {
+    KeepFontAndShadow(Text);
     const int32 Shadow = ReflectedOffset(Text, "ShadowColorAndOpacity");
     if (Shadow >= 0 && *(float*)((uint8*)Text + Shadow + 12) != 0.f)
         if (auto Function = Text->GetFunction("SetShadowColorAndOpacity"))
@@ -4215,7 +4547,10 @@ static void HotbarAmmoLayout(const std::vector<UObject*>& Materials)
 
         bFound = true;
         if (IconAt < CountAt)
+        {
+            KeepRow(Row);
             MoveToRight(Row, Icon);
+        }
     }
 
     // The card is laid out differently from what is expected: write down what is in it, once.
@@ -4333,6 +4668,38 @@ static void HotbarGradientTick(ULONGLONG Now)
         auto Set = (UFunction*)Material->GetFunction("SetTextureParameterValue");
         if (!Set)
             continue;
+        {
+            const FName Parameter = *(const FName*)IconEntry;
+            UObject* Original = Icon;
+            Remember(Material, "Icon", [Parameter, Original](UObject* O)
+                {
+                    auto F = (UFunction*)O->GetFunction("SetTextureParameterValue");
+                    alignas(16) uint8 P[0x200] = {};
+                    if (F && PutParam(P, F, "ParameterName", &Parameter, sizeof(FName)) && PutParam(P, F, "Value", &Original, 8))
+                        O->ProcessEvent(F, P);
+                }, true);
+
+            const FName ScaleName = FName(L"Icon-Scale");
+            float Before = 1.f;
+            if (auto Get = (UFunction*)Material->GetFunction("K2_GetScalarParameterValue"))
+            {
+                alignas(16) uint8 P[0x200] = {};
+                if (PutParam(P, Get, "ParameterName", &ScaleName, sizeof(FName)))
+                {
+                    Material->ProcessEvent(Get, P);
+                    const uint32 At = Get->GetOffset("ReturnValue");
+                    if (At < 0x100)
+                        Before = *(const float*)(P + At);
+                }
+            }
+            Remember(Material, "Scale", [ScaleName, Before](UObject* O)
+                {
+                    auto F = (UFunction*)O->GetFunction("SetScalarParameterValue");
+                    alignas(16) uint8 P[0x200] = {};
+                    if (F && PutParam(P, F, "ParameterName", &ScaleName, sizeof(FName)) && PutParam(P, F, "Value", &Before, 4))
+                        O->ProcessEvent(F, P);
+                });
+        }
         alignas(16) uint8 Params[0x200] = {};
         if (PutParam(Params, Set, "ParameterName", IconEntry, sizeof(FName)) && PutParam(Params, Set, "Value", &Picture, 8))
             Material->ProcessEvent(Set, Params);
@@ -4493,6 +4860,129 @@ static constexpr float MapMoveLeft = 20.f;
 static constexpr float MapMoveDown = 14.f;
 static constexpr float RowMoveDown = 44.f;
 
+// ---- the teardrop player marker, built from plain rectangles (no picture) ----
+// Same coordinates as the SVG original (153.14 x 246.15): a pointed top, then an ellipse drawn over it.
+static constexpr float kArrowTurn = 0.f;      // change to 90 or -90 if the tip does not point where you face
+static float GMinimapX = 0.f, GMinimapY = 0.f;
+static UObject* GMinimapOverlay = nullptr;
+static int32 GMinimapOverlayIndex = -1;
+
+static void PlayerArrowTick(ULONGLONG Now)
+{
+    struct FBar { UObject* Image; int32 Index; float X, Y, W, H, Turn; };
+    static std::vector<FBar> Bars;
+    static UObject* BuiltIn = nullptr;
+    static ULONGLONG LastRun = 0;
+    static float LastYaw = 1e9f, LastX = 1e9f, LastY = 1e9f;
+
+    if (Now - LastRun < 33 || !StillThere(GMinimapOverlay, GMinimapOverlayIndex))
+        return;
+    LastRun = Now;
+
+    if (BuiltIn != GMinimapOverlay || Bars.empty() || !StillThere(Bars[0].Image, Bars[0].Index))
+    {
+        Bars.clear();
+        BuiltIn = GMinimapOverlay;
+        LastYaw = 1e9f;
+
+        const float Edge[4] = { 0.0018f, 0.0070f, 0.0100f, 1.f };      // (6, 25, 33) in linear colour
+        const float Blue[4] = { 0.0097f, 0.4969f, 0.9823f, 1.f };      // (25, 187, 253)
+        auto Bar = [&](float Left, float Top, float W, float H, const float* Colour, float Turn = 0.f)
+            {
+                UObject* Image = AddLayer(GMinimapOverlay, 0.f);
+                if (!Image)
+                    return;
+                UObject* Slot = ObjectAt(Image, "Slot");
+                uint8 Centre = 2;
+                if (Slot)
+                {
+                    if (auto F = Slot->GetFunction("SetHorizontalAlignment")) Slot->ProcessEvent((UFunction*)F, &Centre);
+                    if (auto F = Slot->GetFunction("SetVerticalAlignment")) Slot->ProcessEvent((UFunction*)F, &Centre);
+                }
+                if (auto F = Image->GetFunction("SetColorAndOpacity"))
+                {
+                    float Tint[4] = { Colour[0], Colour[1], Colour[2], Colour[3] };
+                    Image->ProcessEvent((UFunction*)F, Tint);
+                }
+                // an empty image is 32 x 32, so it is scaled to the size wanted
+                if (auto F = Image->GetFunction("SetRenderScale"))
+                {
+                    float Scale[2] = { W / 32.f, H / 32.f };
+                    Image->ProcessEvent((UFunction*)F, Scale);
+                }
+                SetShown(Image, true);
+                // offsets from the middle of the shape, which is 45 units tall
+                Bars.push_back({ Image, Image->Index, Left + W / 2.f - 14.f, Top + H / 2.f - 22.5f, W, H, Turn });
+            };
+
+        constexpr float K = 45.f / 246.154f;             // SVG units to HUD units
+        constexpr float Cx = 76.57f, Cy = 168.23f, Rx = 75.07f, Ry = 76.427f;
+        constexpr float TipX = 75.10f, TipY = 3.38f;
+        constexpr float Thick = 0.8f;                    // the SVG's 3 wide stroke, kept visible at this size
+
+        // a straight piece of outline between two SVG points
+        auto Line = [&](float X1, float Y1, float X2, float Y2)
+            {
+                const float Dx = (X2 - X1) * K, Dy = (Y2 - Y1) * K;
+                const float Length = sqrtf(Dx * Dx + Dy * Dy) + Thick * 0.6f;
+                Bar((X1 + X2) * 0.5f * K - Length / 2.f, (Y1 + Y2) * 0.5f * K - Thick / 2.f, Length, Thick, Edge,
+                    atan2f(Dy, Dx) * 180.f / 3.14159265f);
+            };
+
+        for (int Row = 0; Row < 90; Row++)              // blue fill, half a unit per row
+        {
+            const float Y = (Row + 0.5f) * 0.5f / K;
+            float Left = 1e9f, Right = -1e9f;
+            if (Y > TipY && Y < 142.f)
+            {
+                Left = TipX - (Y - TipY) * (68.133f / 138.764f);
+                Right = TipX + (Y - TipY) * (64.720f / 129.250f);
+            }
+            const float E = (Y - Cy) / Ry;
+            if (fabsf(E) < 1.f)
+            {
+                const float Half = Rx * sqrtf(1.f - E * E);
+                Left = fminf(Left, Cx - Half);
+                Right = fmaxf(Right, Cx + Half);
+            }
+            if (Right > Left)
+                Bar(Left * K, Row * 0.5f, (Right - Left) * K, 0.65f, Blue);
+        }
+
+        Line(6.97f, 142.14f, TipX, TipY);               // the two straight sides
+        Line(TipX, TipY, 139.82f, 132.63f);
+        for (int n = 0; n < 48; n++)                    // the whole ellipse, its top crossing the point
+        {
+            const float A = n * 6.2831853f / 48.f, B = (n + 1) * 6.2831853f / 48.f;
+            Line(Cx + Rx * cosf(A), Cy + Ry * sinf(A), Cx + Rx * cosf(B), Cy + Ry * sinf(B));
+        }
+    }
+
+    auto Controller = LocalController();
+    const int32 At = Controller ? ReflectedOffset((const UObject*)Controller, "ControlRotation") : -1;
+    if (At < 0)
+        return;
+    const float Yaw = *(const float*)((const uint8*)Controller + At + 4) + kArrowTurn;
+    if (fabsf(Yaw - LastYaw) < 0.5f && GMinimapX == LastX && GMinimapY == LastY)
+        return;
+    LastYaw = Yaw;
+    LastX = GMinimapX;
+    LastY = GMinimapY;
+
+    const float R = Yaw * 3.14159265f / 180.f;
+    for (const FBar& B : Bars)
+    {
+        if (!StillThere(B.Image, B.Index))
+            continue;
+        MoveBy(B.Image, GMinimapX + B.X * cosf(R) - B.Y * sinf(R), GMinimapY + B.X * sinf(R) + B.Y * cosf(R));
+        if (auto F = B.Image->GetFunction("SetRenderAngle"))
+        {
+            float Angle = Yaw + B.Turn;
+            B.Image->ProcessEvent((UFunction*)F, &Angle);
+        }
+    }
+}
+
 static void CompassTick(ULONGLONG Now)
 {
     struct FPart
@@ -4575,6 +5065,22 @@ static void CompassTick(ULONGLONG Now)
             Letters[n].Set(AddLetter(Parent, HealthText, Names[n], Size[0]));
     }
 
+    // Shown again after the switch has been off, and hidden again by the undo list.
+    auto Ours = [](UObject* W)
+        {
+            SetShown(W, true);
+            Remember(W, "Ours", [](UObject* O) { SetShown(O, false); });
+        };
+    if (Tabs.Alive())
+        Ours(Tabs.Object);
+    for (auto& Letter : Letters)
+        if (Letter.Alive())
+            Ours(Letter.Object);
+
+    KeepTranslation(Container.Object);
+    for (auto& Part : Row)
+        if (Part.Alive())
+            KeepTranslation(Part.Object);
     MoveBy(Container.Object, -MapMoveLeft, MapMoveDown);
     for (auto& Part : Row)
         if (Part.Alive())
@@ -4617,6 +5123,10 @@ static void CompassTick(ULONGLONG Now)
     const float Y = MapAt[1] + Width / 2.f - (BoxAt[1] + BoxHeight / 2.f);
 
     MoveBy(Tabs.Object, X, Y);
+    GMinimapX = X;
+    GMinimapY = Y;
+    GMinimapOverlay = Overlay.Object;
+    GMinimapOverlayIndex = Overlay.Object->Index;
     if (auto Function = Tabs.Object->GetFunction("SetRenderScale"))
     {
         const float Whole = Width * (1.f + 2.f * CompassTabDepth);
@@ -4628,121 +5138,152 @@ static void CompassTick(ULONGLONG Now)
             MoveBy(Letters[n].Object, X + Spot[n][0] * Width, Y + Spot[n][1] * Width);
 }
 
-// The small, faint line of letters and numbers above your name. Made up once each time the game starts.
-static void MatchIdTick(ULONGLONG Now)
+// Sets a widget's text, only when it says something else.
+static void KeepText(UObject* TextBlock, const wchar_t* Wanted)
 {
-    static ULONGLONG LastRun = 0, LastMade = 0;
-    static UObject* Text = nullptr;
-    static UObject* Parent = nullptr;
-    static int32 TextIndex = -1, ParentIndex = -1, NameIndex = -1;
+    const int32 Offset = ReflectedOffset((const UObject*)TextBlock, "Text");
+    if (Offset < 0 || TextToWide(GetFromOffset<FText>((const UObject*)TextBlock, (uint32)Offset)) == Wanted)
+        return;
+    FText Text = MakeText(Wanted);
+    if (auto Function = TextBlock->GetFunction("SetText"))
+        TextBlock->ProcessEvent((UFunction*)Function, &Text);
+}
 
-    if (Now - LastRun < 250 || !LocalController() || !GPanelName.Alive())
+static void SetVisibilityOf(UObject* Widget, uint8 Visibility)
+{
+    if (auto Function = Widget->GetFunction("SetVisibility"))
+        Widget->ProcessEvent((UFunction*)Function, &Visibility);
+}
+
+// The lobby: only the Play button at the bottom, and our own news at the top left.
+static void LobbyScreenTick(ULONGLONG Now)
+{
+    const wchar_t* Header = L"Battle Royale - Public Test";
+    const wchar_t* Body =
+        L"Welcome to the Fortnite Battle Royale\nPvP Public Test.\n\n"
+        L"We expect the servers will probably\nbreak and there will be other crashes\n"
+        L"and bugs. We hope you enjoy the mode\nand look forward to your feedback.\n\n"
+        L"You\u2019ll have 99 enemies, but a husk ain\u2019t\none!\n\n"
+        L"P.S. - Squads are coming. Until then no\nteaming, it\u2019s cheating and a bannable\noffense.";
+
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) {
+        return ClassHas(C, L"TextBlock") || ClassHas(C, L"Rotator") || ClassHas(C, L"Border") ||
+               ClassHas(C, L"Blur") || ClassHas(C, L"HorizontalBox") || ClassHas(C, L"Image") ||
+               ClassHas(C, L"LobbyPlayer"); }))
+    {
+        auto Object = (UObject*)Item;
+        if (!Object || !Object->Class || Object->IsDefaultObject())
+            continue;
+
+        // The plus signs in the empty party spots, and the name and "Not Ready" above your character.
+        const std::wstring& Kind = WideObjectName((const UObject*)Object->Class);
+        if (Kind == L"LobbyPlayerAddPlayer_C" || Kind == L"LobbyPlayerPadTop_C")
+        {
+            SetVisibilityOf(Object, 1);   // collapsed
+            continue;
+        }
+
+        // Only parts placed directly in the matchmaking box, the news box or the lobby itself.
+        auto Tree = (const UObject*)Object->Outer;
+        auto Owner = Tree ? (const UObject*)Tree->Outer : nullptr;
+        if (!Owner || !Owner->Class)
+            continue;
+        const std::wstring& OwnerClass = WideObjectName((const UObject*)Owner->Class);
+        const std::wstring& Name = WideObjectName((const UObject*)Object);
+        const std::wstring& Class = WideObjectName((const UObject*)Object->Class);
+
+        if (OwnerClass == L"AthenaMatchmakingWidget_C")
+        {
+            if (Name == L"CommonTextBlock_0" || Name == L"CommonTextBlock_1" || Name == L"PlaylistRotator" ||
+                Name == L"TeamFillRotator" || Name == L"TeamFillRow")
+                SetVisibilityOf(Object, 1);   // collapsed
+            else if (Name == L"CommonBorder_3")
+            {
+                // The see-through panel behind them. Only its colour goes, so nothing inside it does.
+                float Clear[4] = {};
+                if (auto Function = Object->GetFunction("SetBrushColor"))
+                    Object->ProcessEvent((UFunction*)Function, Clear);
+            }
+            else if (Name == L"BackgroundBlur_0")
+            {
+                float None = 0.f;
+                if (auto Function = Object->GetFunction("SetBlurStrength"))
+                    Object->ProcessEvent((UFunction*)Function, &None);
+            }
+        }
+        else if (OwnerClass == L"AthenaLobby_C" && Name == L"Image_0")
+        {
+            // The Fortnite Battle Royale logo, grown from its top-right corner so it stays on screen.
+            float TopRight[2] = { 1.f, 0.f };
+            float Scale[2] = { 1.5f, 1.5f };
+            if (auto Function = Object->GetFunction("SetRenderTransformPivot"))
+                Object->ProcessEvent((UFunction*)Function, TopRight);
+            if (auto Function = Object->GetFunction("SetRenderScale"))
+                Object->ProcessEvent((UFunction*)Function, Scale);
+        }
+        else if (OwnerClass == L"AthenaNews_C" && Class.find(L"TextBlock") != std::wstring::npos)
+        {
+            if (Name == L"NewsHeader")
+                KeepText(Object, Header);
+            else if (Name == L"GeneralNews")
+            {
+                KeepText(Object, Body);
+                SetVisibilityOf(Object, 3);   // shown, and clicks pass through
+            }
+        }
+    }
+}
+
+// Takes the Leaderboards and Stats tabs off the top of the lobby, leaving the Lobby tab.
+// They are found by their labels: the button or tab that holds the label is collapsed.
+static void LobbyTabsTick(ULONGLONG Now)
+{
+    static ULONGLONG LastRun = 0;
+    if (Now - LastRun < 16 || !TakeLobbyScanTurn(Now))
         return;
     LastRun = Now;
-    UObject* Name = (UObject*)GPanelName.Object;
 
-    if (!GPanelSmallName.empty())
+    // Apply both lobby changes together on the first available lobby scan.
+    LobbyScreenTick(Now);
+
+    for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"TextBlock"); }))
     {
-        if (StillThere(Text, TextIndex))
-            SetShown(Text, false);
-        Text = nullptr;
-        return;
-    }
+        auto Object = (UObject*)Item;
+        if (!Object || !Object->Class || Object->IsDefaultObject())
+            continue;
 
-    if (!StillThere(Text, TextIndex) || !StillThere(Parent, ParentIndex) || NameIndex != Name->Index)
-    {
-        if (Now - LastMade < 2000 || !TakeScanTurn(Now))
-            return;
-        LastMade = Now;
-
-        // The health number's font, to start from.
-        const UObject* HealthText = nullptr;
-        for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"TextBlock"); }))
+        // The nearest button or tab around the text. The cheap checks come first.
+        UObject* Button = nullptr;
+        bool bLive = false, bInventory = false;
+        for (auto Outer = (UObject*)Object->Outer; Outer; Outer = (UObject*)Outer->Outer)
         {
-            auto Object = (UObject*)Item;
-            if (!Object || Object->IsDefaultObject() || WideObjectName((const UObject*)Object) != L"TextCurrentStat")
-                continue;
-            bool bLive = false;
-            int Depth = 0;
-            if (!PathWithin((const UObject*)Object, L"HitPointBarHealth", bLive, Depth).empty() && bLive)
-                HealthText = (const UObject*)Object;
-        }
-
-        // The nearest overlay around the name, going out through the widgets that hold it.
-        UObject* Overlay = nullptr;
-        UObject* At = Name;
-        for (int n = 0; At && n < 40 && !Overlay; n++)
-        {
-            UObject* Up = HeldObject(HeldObject(At, "Slot"), "Parent");
-            if (!Up)   // the top of one widget: carry on from the widget itself
-                At = At->Outer ? (UObject*)((UObject*)At->Outer)->Outer : nullptr;
-            else if (IsOverlay(Up))
-                Overlay = Up;
-            else
-                At = Up;
-        }
-        if (!HealthText || !Overlay)
-            return;
-
-        if (StillThere(Text, TextIndex))
-            SetShown(Text, false);
-        Text = AddAmmoText(Overlay, HealthText);
-        if (!Text)
-            return;
-        Parent = Overlay;
-        TextIndex = Text->Index;
-        ParentIndex = Parent->Index;
-        NameIndex = Name->Index;
-
-        UObject* Slot = HeldObject(Text, "Slot");
-        uint8 Start = 1;   // left, top
-        float None[4] = {};
-        if (Slot)
-        {
-            if (auto Function = Slot->GetFunction("SetHorizontalAlignment"))
-                Slot->ProcessEvent((UFunction*)Function, &Start);
-            if (auto Function = Slot->GetFunction("SetVerticalAlignment"))
-                Slot->ProcessEvent((UFunction*)Function, &Start);
-            if (auto Function = Slot->GetFunction("SetPadding"))
-                Slot->ProcessEvent((UFunction*)Function, None);
-        }
-
-        FText Shown = MakeText(MatchId());
-        if (auto Function = Text->GetFunction("SetText"))
-            Text->ProcessEvent((UFunction*)Function, &Shown);
-
-        // Small, regular weight and no outline.
-        static auto Info = FindStruct("SlateFontInfo");
-        const int32 FontOffset = ReflectedOffset(HealthText, "Font");
-        const int32 Size = Info ? Info->GetPropertiesSize() : 0;
-        const uint32 SizeAt = Info ? Info->GetOffset("Size") : (uint32)-1;
-        const uint32 FaceAt = Info ? Info->GetOffset("TypefaceFontName") : (uint32)-1;
-        alignas(16) uint8 Font[0x200] = {};
-        if (FontOffset >= 0 && Size > 0 && Size <= (int32)sizeof(Font) && SizeAt != (uint32)-1)
-        {
-            memcpy(Font, (const uint8*)HealthText + FontOffset, Size);
-            *(int32*)(Font + SizeAt) = 11;
-            if (FaceAt != (uint32)-1)
+            const std::wstring& OuterName = WideObjectName((const UObject*)Outer);
+            bLive |= OuterName.find(L"FortGameInstance") != std::wstring::npos;
+            bInventory |= OuterName.rfind(L"ItemManagementScreen", 0) == 0;   // has a Stats tab of its own
+            if (!Button && Outer->Class)
             {
-                const FName Regular = FName(L"Regular");
-                memcpy(Font + FaceAt, &Regular, sizeof(FName));
+                const std::wstring& Class = WideObjectName((const UObject*)Outer->Class);
+                if (Class.find(L"Button") != std::wstring::npos || Class.find(L"Tab") != std::wstring::npos)
+                    Button = Outer;
             }
-            if (auto Function = Text->GetFunction("SetFont"))
-                Text->ProcessEvent((UFunction*)Function, Font);
         }
-        if (auto Function = Text->GetFunction("SetRenderOpacity"))
-        {
-            float Faint = 0.35f;
-            Text->ProcessEvent((UFunction*)Function, &Faint);
-        }
-        SetShown(Text, true);
-    }
+        if (!Button || !bLive || bInventory)
+            continue;
 
-    // Just above the name, wherever that is.
-    float NameAt[2] = { -1.f, -1.f }, NameSize[2], BoxAt[2] = { -1.f, -1.f }, BoxSize[2];
-    Measure(Name, NameAt, NameSize);
-    Measure(Parent, BoxAt, BoxSize);
-    MoveBy(Text, NameAt[0] - BoxAt[0], NameAt[1] - BoxAt[1] - 15.f);
+        const int32 Offset = ReflectedOffset((const UObject*)Object, "Text");
+        if (Offset < 0)
+            continue;
+
+        const std::wstring Label = Lowered(TextToWide(GetFromOffset<FText>((const UObject*)Object, (uint32)Offset)));
+        if (Label != L"leaderboards" && Label != L"leaderboard" && Label != L"stats")
+            continue;
+
+        if (auto Function = Button->GetFunction("SetVisibility"))
+        {
+            uint8 Collapsed = 1;
+            Button->ProcessEvent((UFunction*)Function, &Collapsed);
+        }
+    }
 }
 
 // The client fires the gun, so it needs the same stats as the server.
@@ -4761,6 +5302,14 @@ static void NocturnoTick(ULONGLONG Now)
 static void GameThreadTick()
 {
     const ULONGLONG Now = GetTickCount64();
+
+    // This is called after every game event, which is many times a frame. Once per clock step
+    // (about 15 ms) is enough for everything below, and saves walking thousands of objects each time.
+    static ULONGLONG LastTick = 0;
+    if (Now == LastTick)
+        return;
+    LastTick = Now;
+
     GTickCount++;
     GTickStage = 0;
     IndexObjectsStep();
@@ -4769,20 +5318,25 @@ static void GameThreadTick()
 
     // The HUD is rebuilt between matches, so look for it again every couple of seconds.
     static ULONGLONG LastBars = 0, LastTips = 0;
-    if (Now - LastBars >= 2000 && TakeScanTurn(Now))
+    const bool bHud16 = GameOptions::bHud16.load();
+    if (!bHud16)
+        RunStep(16, L"HudRestoreTick", HudRestoreTick, Now);
+
+    if (bHud16 && Now - LastBars >= 2000 && TakeScanTurn(Now))
     {
         LastBars = Now;
         GTickStage = 1;
         LongHealthBarsTick();
     }
-    else if (Now - LastTips >= 2000 && TakeScanTurn(Now))
+    else if (bHud16 && Now - LastTips >= 2000 && TakeScanTurn(Now))
     {
         LastTips = Now;
         GTickStage = 1;
         RemoveBarTips();
     }
 
-    NamePanelGuarded(Now);
+    if (bHud16)
+        NamePanelGuarded(Now);
 
     if (GFaultToReport)
     {
@@ -4814,12 +5368,16 @@ static void GameThreadTick()
         RunStep(12, L"ScarFireRateTick", ScarFireRateTick, Now);
         RunStep(13, L"MapTextureTick", MapTextureTick, Now);
         RunStep(14, L"Gameplay16Tick", Gameplay16Tick, Now);
-        RunStep(15, L"PlayerIconTick", PlayerIconTick, Now);
-        RunStep(16, L"MapArrowTick", MapArrowTick, Now);
-        RunStep(17, L"HotbarGradientTick", HotbarGradientTick, Now);
-        RunStep(18, L"CompassTick", CompassTick, Now);
+        if (GameOptions::bHud16.load())
+            RunStep(15, L"PlayerIconTick", PlayerIconTick, Now);
+        // MapArrowTick is not run: the map could not draw the downloaded picture, which left no arrow at all.
+        // RunStep(16, L"PlayerArrowTick", PlayerArrowTick, Now);   // off: suspected cause of the lobby lag
+        if (GameOptions::bHud16.load())
+            RunStep(17, L"HotbarGradientTick", HotbarGradientTick, Now);
+        if (GameOptions::bHud16.load())
+            RunStep(18, L"CompassTick", CompassTick, Now);
         RunStep(19, L"NocturnoTick", NocturnoTick, Now);
-        RunStep(20, L"MatchIdTick", MatchIdTick, Now);
+        RunStep(20, L"LobbyTabsTick", LobbyTabsTick, Now);
         GTickStage = 6;
     }
 

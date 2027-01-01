@@ -19,6 +19,7 @@
 #include <cmath>
 #include <algorithm>
 #include "../Public/GameOptions.h"
+#include "../Public/BurbankFont.h"
 #include "../../../Four_E_Zero_H/FortniteGame/Public/Nocturno.h"
 
 bool bEOREnabled = true;
@@ -972,12 +973,12 @@ static bool TakeScanTurn(ULONGLONG Now)
     return true;
 }
 
-// Lobby widgets are refreshed periodically. Scanning every indexed object each
-// frame caused severe CPU usage in the front-end and Battle Royale lobby.
+// Lobby widgets are refreshed on the client tick instead of waiting behind the
+// slower background scans used by other features. One lobby scan per ~16 ms.
 static bool TakeLobbyScanTurn(ULONGLONG Now)
 {
     static ULONGLONG Last = 0;
-    if (Now - Last < 100)
+    if (Now - Last < 16)
         return false;
     Last = Now;
     return true;
@@ -990,20 +991,16 @@ using FObjectPtr = decltype(TUObjectArray::GetObjectByIndex(0));
 static std::vector<std::pair<FObjectPtr, const UClass*>> GSlots;              // what was last seen at each index
 static std::unordered_map<const UClass*, std::unordered_set<int>> GByClass;
 
-static void IndexObjectsStep(ULONGLONG Now)
+static void IndexObjectsStep()
 {
     static int Next = 0;
-    static ULONGLONG LastIndexRun = 0;
-    if (Now - LastIndexRun < 16)
-        return;
-    LastIndexRun = Now;
     const int Total = TUObjectArray::Num();
     if (Total <= 0)
         return;
     if ((int)GSlots.size() < Total)
         GSlots.resize(Total, { nullptr, nullptr });
 
-    for (int n = 0; n < 1024 && n < Total; n++, Next++)
+    for (int n = 0; n < 6000 && n < Total; n++, Next++)
     {
         if (Next >= Total)
             Next = 0;
@@ -1880,8 +1877,9 @@ static void WidenGun(const UObject* Gun, int32 HandleOffset, uint32 SpreadOffset
     static std::map<float*, float> Stock;
     const float Normal = Stock.emplace(Value, *Value).first->second;
 
-    // Aiming is the game's own accuracy. From the hip every gun is 50% less accurate.
-    const float Aim = 1.f;
+    // Aiming is widened by kExtraSpread. From the hip every gun is less accurate again.
+    constexpr float kExtraSpread = 2.0f;   // 1 = the game's own; higher = wider crosshair and bullets
+    const float Aim = kExtraSpread;
     const float Hip = GWideSpread ? Aim / kHipAccuracyKept : Aim;   // the "1.6 gun accuracy" switch
 
     const FGunSpread Spread{ Value, Normal * Hip, Normal * Aim };
@@ -3348,73 +3346,94 @@ static void SetBurbankFont(UObject* TextBlock)
     TextBlock->ProcessEvent((UFunction*)Function, Params);
 }
 
-// The player ID: the Burbank font, in a style that is not Burbank Big. The game keeps both inside one
-// font called "Burbank", so this looks through its styles and picks one by name.
-static void SetIdFont(UObject* TextBlock)
+// Writes the built-in font next to the player ID file, as the game loads fonts from disk.
+static std::wstring IdFontFile()
 {
-    static UObject* Burbank = nullptr;
-    static uint8 Style[8] = {};
-    static bool bHaveStyle = false, bTold = false;
-    static ULONGLONG LastSearch = 0;
-    const ULONGLONG Now = GetTickCount64();
+    wchar_t Folder[MAX_PATH] = {};
+    const DWORD Length = GetEnvironmentVariableW(L"LOCALAPPDATA", Folder, MAX_PATH);
+    if (!Length || Length >= MAX_PATH)
+        return std::wstring();
 
-    if (!Burbank && (!LastSearch || Now - LastSearch >= 2000) && TakeScanTurn(Now))
-    {
-        LastSearch = Now;
-        for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Font"); }))
-        {
-            auto Object = (UObject*)Item;
-            if (Object && Object->Class && WideObjectName((const UObject*)Object) == L"Burbank" &&
-                WideObjectName((const UObject*)Object->Class) == L"Font")
-                Burbank = Object;
-        }
-    }
+    const std::wstring Path = std::wstring(Folder) + L"\\FourEZeroH_BurbankBigWideMedium.otf";
 
-    static auto Info = FindStruct("SlateFontInfo");
+    std::ifstream Old(Path, std::ios::binary | std::ios::ate);
+    if (Old && (size_t)Old.tellg() == sizeof(kBurbankBigWideMedium))
+        return Path;
+    Old.close();
+
+    std::ofstream File(Path, std::ios::binary | std::ios::trunc);
+    File.write((const char*)kBurbankBigWideMedium, sizeof(kBurbankBigWideMedium));
+    File.close();
+    return File ? Path : std::wstring();
+}
+
+// Makes a Font object holding just that file. Made once and kept for as long as the game runs.
+static UObject* MakeIdFont()
+{
+    static auto Class = (UClass*)TUObjectArray::FindObject("Font", 0x20);
     static auto Composite = FindStruct("CompositeFont");
     static auto Typeface = FindStruct("Typeface");
     static auto Entry = FindStruct("TypefaceEntry");
-    if (!Burbank || !Info || !Composite || !Typeface || !Entry)
-        return;
+    static auto Data = FindStruct("FontData");
+    if (!Class || !Composite || !Typeface || !Entry || !Data)
+        return nullptr;
 
-    if (!bHaveStyle && !bTold)
+    const uint32 DefaultAt = Composite->GetOffset("DefaultTypeface");
+    const uint32 ListAt = Typeface->GetOffset("Fonts");
+    const uint32 NameAt = Entry->GetOffset("Name");
+    const uint32 DataAt = Entry->GetOffset("Font");
+    const uint32 FileAt = Data->GetOffset("FontFilename");
+    const int32 Step = Entry->GetPropertiesSize();
+    if (DefaultAt == (uint32)-1 || ListAt == (uint32)-1 || NameAt == (uint32)-1 || DataAt == (uint32)-1 ||
+        FileAt == (uint32)-1 || Step <= 0 || Step > 0x100)
+        return nullptr;
+
+    const std::wstring Path = IdFontFile();
+    if (Path.empty())
+        return nullptr;
+
+    UObject* Font = (UObject*)UGameplayStatics::SpawnObject(Class, (UObject*)UEngine::GetEngine());
+    if (!Font)
+        return nullptr;
+
+    const int32 FontAt = ReflectedOffset(Font, "CompositeFont");
+    const int32 CacheAt = ReflectedOffset(Font, "FontCacheType");
+    if (FontAt < 0 || CacheAt < 0)
+        return nullptr;
+    Font->AddToRoot();   // or the game would throw it away
+
+    // One typeface called "Default", which reads from the file.
+    uint8* One = (uint8*)FMemory::Malloc(Step);
+    memset(One, 0, Step);
+    const FName Default(L"Default");
+    memcpy(One + NameAt, &Default, sizeof(FName));
+    new (One + DataAt + FileAt) FString(Path.c_str());
+
+    uint8* List = (uint8*)Font + FontAt + DefaultAt + ListAt;
+    *(uint8**)List = One;
+    *(int32*)(List + 8) = 1;    // count
+    *(int32*)(List + 12) = 1;   // room
+
+    *((uint8*)Font + CacheAt) = 1;   // EFontCacheType::Runtime
+    return Font;
+}
+
+// The player ID: Burbank Big Wide Medium.
+static void SetIdFont(UObject* TextBlock)
+{
+    static UObject* Font = nullptr;
+    static bool bTried = false;
+
+    if (!bTried)
     {
-        const int32 FontAt = ReflectedOffset(Burbank, "CompositeFont");
-        const uint32 DefaultAt = Composite->GetOffset("DefaultTypeface");
-        const uint32 ListAt = Typeface->GetOffset("Fonts");
-        const uint32 NameAt = Entry->GetOffset("Name");
-        const int32 Step = Entry->GetPropertiesSize();
-        if (FontAt < 0 || DefaultAt == (uint32)-1 || ListAt == (uint32)-1 || NameAt == (uint32)-1 || Step <= 0)
-            return;
-
-        const uint8* List = (const uint8*)Burbank + FontAt + DefaultAt + ListAt;
-        const uint8* Data = *(const uint8* const*)List;
-        const int32 Num = *(const int32*)(List + 8);
-
-        std::wstring All, Picked;
-        int Best = 0;
-        for (int n = 0; Data && n < Num && n < 32; n++)
-        {
-            const uint8* At = Data + n * Step + NameAt;
-            const auto Narrow = ((FName*)At)->ToString();
-            const std::wstring Name(Narrow.begin(), Narrow.end());
-            All += L" " + Name;
-
-            // "Small" is best, then anything that is not "Big".
-            const std::wstring Low = Lowered(Name);
-            const int Score = Low.find(L"small") != std::wstring::npos ? 2 : Low.find(L"big") == std::wstring::npos ? 1 : 0;
-            if (Score > Best)
-            {
-                Best = Score;
-                Picked = Name;
-                memcpy(Style, At, sizeof(FName));
-                bHaveStyle = true;
-            }
-        }
-
-        bTold = true;
-        TellServer(L"player id font: Burbank has" + All + (bHaveStyle ? L"; using " + Picked : L"; none is non-Big"));
+        bTried = true;   // one go only, so a failure can't pile up objects
+        Font = MakeIdFont();
+        TellServer(Font ? L"player id font: loaded Burbank Big Wide Medium" : L"player id font: could not load it");
     }
+
+    static auto Info = FindStruct("SlateFontInfo");
+    if (!Font || !Info)
+        return;
 
     const int32 Offset = ReflectedOffset(TextBlock, "Font");
     auto Function = TextBlock->GetFunction("SetFont");
@@ -3423,17 +3442,18 @@ static void SetIdFont(UObject* TextBlock)
     const uint32 Face = Info->GetOffset("TypefaceFontName");
     const int32 Size = Info->GetPropertiesSize();
     uint8 Params[0x200] = {};
-    if (!bHaveStyle || Offset < 0 || !Function || FontObject == (uint32)-1 || Face == (uint32)-1 ||
+    if (Offset < 0 || !Function || FontObject == (uint32)-1 || Face == (uint32)-1 ||
         Size <= 0 || Size > (int32)sizeof(Params))
         return;
 
     // Called often, so leave it alone while it is still right.
+    const FName Default(L"Default");
     memcpy(Params, (uint8*)TextBlock + Offset, Size);
-    if (*(UObject**)(Params + FontObject) == Burbank && !memcmp(Params + Face, Style, sizeof(FName)))
+    if (*(UObject**)(Params + FontObject) == Font && !memcmp(Params + Face, &Default, sizeof(FName)))
         return;
 
-    *(UObject**)(Params + FontObject) = Burbank;
-    memcpy(Params + Face, Style, sizeof(FName));
+    *(UObject**)(Params + FontObject) = Font;
+    memcpy(Params + Face, &Default, sizeof(FName));
     if (FontMaterial != (uint32)-1)
         *(UObject**)(Params + FontMaterial) = nullptr;
     TextBlock->ProcessEvent((UFunction*)Function, Params);
@@ -4864,127 +4884,74 @@ static constexpr float MapMoveLeft = 20.f;
 static constexpr float MapMoveDown = 14.f;
 static constexpr float RowMoveDown = 44.f;
 
-// ---- the teardrop player marker, built from plain rectangles (no picture) ----
-// Same coordinates as the SVG original (153.14 x 246.15): a pointed top, then an ellipse drawn over it.
+// ---- the teardrop player marker: one picture over the middle of the minimap ----
+// The picture (kMapArrow) is square with the round part's centre in the middle, so it turns about your position.
 static constexpr float kArrowTurn = 0.f;      // change to 90 or -90 if the tip does not point where you face
+static constexpr float kArrowSize = 32.f;     // HUD units for the whole square; the teardrop is about 23 tall
 static float GMinimapX = 0.f, GMinimapY = 0.f;
 static UObject* GMinimapOverlay = nullptr;
 static int32 GMinimapOverlayIndex = -1;
 
 static void PlayerArrowTick(ULONGLONG Now)
 {
-    struct FBar { UObject* Image; int32 Index; float X, Y, W, H, Turn; };
-    static std::vector<FBar> Bars;
+    static UObject* Marker = nullptr;
+    static int32 MarkerIndex = -1;
     static UObject* BuiltIn = nullptr;
     static ULONGLONG LastRun = 0;
-    static float LastYaw = 1e9f, LastX = 1e9f, LastY = 1e9f;
 
-    if (Now - LastRun < 33 || !StillThere(GMinimapOverlay, GMinimapOverlayIndex))
+    if (Now - LastRun < 33)
         return;
     LastRun = Now;
 
-    if (BuiltIn != GMinimapOverlay || Bars.empty() || !StillThere(Bars[0].Image, Bars[0].Index))
+    auto Controller = LocalController();
+    if (!Controller || (!GArrowIcon.Picture && !TakeScanTurn(Now)) || !FetchIcon(GArrowIcon, Now))
+        return;
+    if (!StillThere(GMinimapOverlay, GMinimapOverlayIndex))
+        return;
+
+    if (BuiltIn != GMinimapOverlay || !StillThere(Marker, MarkerIndex))
     {
-        Bars.clear();
+        Marker = AddLayer(GMinimapOverlay, 0.f);
+        if (!Marker)
+            return;
+        MarkerIndex = Marker->Index;
         BuiltIn = GMinimapOverlay;
-        LastYaw = 1e9f;
 
-        const float Edge[4] = { 0.0018f, 0.0070f, 0.0100f, 1.f };      // (6, 25, 33) in linear colour
-        const float Blue[4] = { 0.0097f, 0.4969f, 0.9823f, 1.f };      // (25, 187, 253)
-        auto Bar = [&](float Left, float Top, float W, float H, const float* Colour, float Turn = 0.f)
-            {
-                UObject* Image = AddLayer(GMinimapOverlay, 0.f);
-                if (!Image)
-                    return;
-                UObject* Slot = ObjectAt(Image, "Slot");
-                uint8 Centre = 2;
-                if (Slot)
-                {
-                    if (auto F = Slot->GetFunction("SetHorizontalAlignment")) Slot->ProcessEvent((UFunction*)F, &Centre);
-                    if (auto F = Slot->GetFunction("SetVerticalAlignment")) Slot->ProcessEvent((UFunction*)F, &Centre);
-                }
-                if (auto F = Image->GetFunction("SetColorAndOpacity"))
-                {
-                    float Tint[4] = { Colour[0], Colour[1], Colour[2], Colour[3] };
-                    Image->ProcessEvent((UFunction*)F, Tint);
-                }
-                // an empty image is 32 x 32, so it is scaled to the size wanted
-                if (auto F = Image->GetFunction("SetRenderScale"))
-                {
-                    float Scale[2] = { W / 32.f, H / 32.f };
-                    Image->ProcessEvent((UFunction*)F, Scale);
-                }
-                SetShown(Image, true);
-                // offsets from the middle of the shape, which is 45 units tall
-                Bars.push_back({ Image, Image->Index, Left + W / 2.f - 14.f, Top + H / 2.f - 22.5f, W, H, Turn });
-            };
-
-        constexpr float K = 45.f / 246.154f;             // SVG units to HUD units
-        constexpr float Cx = 76.57f, Cy = 168.23f, Rx = 75.07f, Ry = 76.427f;
-        constexpr float TipX = 75.10f, TipY = 3.38f;
-        constexpr float Thick = 0.8f;                    // the SVG's 3 wide stroke, kept visible at this size
-
-        // a straight piece of outline between two SVG points
-        auto Line = [&](float X1, float Y1, float X2, float Y2)
-            {
-                const float Dx = (X2 - X1) * K, Dy = (Y2 - Y1) * K;
-                const float Length = sqrtf(Dx * Dx + Dy * Dy) + Thick * 0.6f;
-                Bar((X1 + X2) * 0.5f * K - Length / 2.f, (Y1 + Y2) * 0.5f * K - Thick / 2.f, Length, Thick, Edge,
-                    atan2f(Dy, Dx) * 180.f / 3.14159265f);
-            };
-
-        for (int Row = 0; Row < 90; Row++)              // blue fill, half a unit per row
+        UObject* Slot = ObjectAt(Marker, "Slot");
+        uint8 Centre = 2;
+        if (Slot)
         {
-            const float Y = (Row + 0.5f) * 0.5f / K;
-            float Left = 1e9f, Right = -1e9f;
-            if (Y > TipY && Y < 142.f)
-            {
-                Left = TipX - (Y - TipY) * (68.133f / 138.764f);
-                Right = TipX + (Y - TipY) * (64.720f / 129.250f);
-            }
-            const float E = (Y - Cy) / Ry;
-            if (fabsf(E) < 1.f)
-            {
-                const float Half = Rx * sqrtf(1.f - E * E);
-                Left = fminf(Left, Cx - Half);
-                Right = fmaxf(Right, Cx + Half);
-            }
-            if (Right > Left)
-                Bar(Left * K, Row * 0.5f, (Right - Left) * K, 0.65f, Blue);
+            if (auto F = Slot->GetFunction("SetHorizontalAlignment")) Slot->ProcessEvent((UFunction*)F, &Centre);
+            if (auto F = Slot->GetFunction("SetVerticalAlignment")) Slot->ProcessEvent((UFunction*)F, &Centre);
         }
-
-        Line(6.97f, 142.14f, TipX, TipY);               // the two straight sides
-        Line(TipX, TipY, 139.82f, 132.63f);
-        for (int n = 0; n < 48; n++)                    // the whole ellipse, its top crossing the point
-        {
-            const float A = n * 6.2831853f / 48.f, B = (n + 1) * 6.2831853f / 48.f;
-            Line(Cx + Rx * cosf(A), Cy + Ry * sinf(A), Cx + Rx * cosf(B), Cy + Ry * sinf(B));
-        }
+        SetPicture(Marker, "SetBrushFromTextureDynamic", GArrowIcon.Picture);
     }
 
-    auto Controller = LocalController();
-    const int32 At = Controller ? ReflectedOffset((const UObject*)Controller, "ControlRotation") : -1;
+    // Scaled from the size the image really has, which may be the picture's own 128 and not an empty image's 32.
+    static auto BrushInfo = FindStruct("SlateBrush");
+    const uint32 SizeAt = BrushInfo ? BrushInfo->GetOffset("ImageSize") : (uint32)-1;
+    const int32 BrushAt = ReflectedOffset(Marker, "Brush");
+    float Drawn = 0.f;
+    if (SizeAt != (uint32)-1 && BrushAt >= 0)
+        Drawn = GetFromOffset<float>(Marker, (uint32)BrushAt + SizeAt);
+    if (Drawn < 1.f)
+        Drawn = 128.f;
+    if (auto F = Marker->GetFunction("SetRenderScale"))
+    {
+        float Scale[2] = { kArrowSize / Drawn, kArrowSize / Drawn };
+        Marker->ProcessEvent((UFunction*)F, Scale);
+    }
+
+    SetShown(Marker, true);
+    Remember(Marker, "Ours", [](UObject* O) { SetShown(O, false); });
+    MoveBy(Marker, GMinimapX, GMinimapY);
+
+    const int32 At = ReflectedOffset((const UObject*)Controller, "ControlRotation");
     if (At < 0)
         return;
-    const float Yaw = *(const float*)((const uint8*)Controller + At + 4) + kArrowTurn;
-    if (fabsf(Yaw - LastYaw) < 0.5f && GMinimapX == LastX && GMinimapY == LastY)
-        return;
-    LastYaw = Yaw;
-    LastX = GMinimapX;
-    LastY = GMinimapY;
-
-    const float R = Yaw * 3.14159265f / 180.f;
-    for (const FBar& B : Bars)
-    {
-        if (!StillThere(B.Image, B.Index))
-            continue;
-        MoveBy(B.Image, GMinimapX + B.X * cosf(R) - B.Y * sinf(R), GMinimapY + B.X * sinf(R) + B.Y * cosf(R));
-        if (auto F = B.Image->GetFunction("SetRenderAngle"))
-        {
-            float Angle = Yaw + B.Turn;
-            B.Image->ProcessEvent((UFunction*)F, &Angle);
-        }
-    }
+    float Angle = *(const float*)((const uint8*)Controller + At + 4) + kArrowTurn;
+    if (auto F = Marker->GetFunction("SetRenderAngle"))
+        Marker->ProcessEvent((UFunction*)F, &Angle);
 }
 
 static void CompassTick(ULONGLONG Now)
@@ -5243,7 +5210,7 @@ static void LobbyScreenTick(ULONGLONG Now)
 static void LobbyTabsTick(ULONGLONG Now)
 {
     static ULONGLONG LastRun = 0;
-    if (Now - LastRun < 100 || !TakeLobbyScanTurn(Now))
+    if (Now - LastRun < 1000 || !TakeLobbyScanTurn(Now))   // was 16: two full widget scans every frame
         return;
     LastRun = Now;
 
@@ -5316,7 +5283,7 @@ static void GameThreadTick()
 
     GTickCount++;
     GTickStage = 0;
-    IndexObjectsStep(Now);
+    IndexObjectsStep();
 
     static ULONGLONG LastTurbo = 0, LastKillFeed = 0, LastStorm = 0, LastGliders = 0;
 
@@ -5375,7 +5342,8 @@ static void GameThreadTick()
         if (GameOptions::bHud16.load())
             RunStep(15, L"PlayerIconTick", PlayerIconTick, Now);
         // MapArrowTick is not run: the map could not draw the downloaded picture, which left no arrow at all.
-        // RunStep(16, L"PlayerArrowTick", PlayerArrowTick, Now);   // off: suspected cause of the lobby lag
+        if (GameOptions::bHud16.load())
+            RunStep(16, L"PlayerArrowTick", PlayerArrowTick, Now);
         if (GameOptions::bHud16.load())
             RunStep(17, L"HotbarGradientTick", HotbarGradientTick, Now);
         if (GameOptions::bHud16.load())

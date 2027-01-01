@@ -972,12 +972,12 @@ static bool TakeScanTurn(ULONGLONG Now)
     return true;
 }
 
-// Lobby widgets are refreshed on the client tick instead of waiting behind the
-// slower background scans used by other features. One lobby scan per ~16 ms.
+// Lobby widgets are refreshed periodically. Scanning every indexed object each
+// frame caused severe CPU usage in the front-end and Battle Royale lobby.
 static bool TakeLobbyScanTurn(ULONGLONG Now)
 {
     static ULONGLONG Last = 0;
-    if (Now - Last < 16)
+    if (Now - Last < 100)
         return false;
     Last = Now;
     return true;
@@ -990,16 +990,20 @@ using FObjectPtr = decltype(TUObjectArray::GetObjectByIndex(0));
 static std::vector<std::pair<FObjectPtr, const UClass*>> GSlots;              // what was last seen at each index
 static std::unordered_map<const UClass*, std::unordered_set<int>> GByClass;
 
-static void IndexObjectsStep()
+static void IndexObjectsStep(ULONGLONG Now)
 {
     static int Next = 0;
+    static ULONGLONG LastIndexRun = 0;
+    if (Now - LastIndexRun < 16)
+        return;
+    LastIndexRun = Now;
     const int Total = TUObjectArray::Num();
     if (Total <= 0)
         return;
     if ((int)GSlots.size() < Total)
         GSlots.resize(Total, { nullptr, nullptr });
 
-    for (int n = 0; n < 6000 && n < Total; n++, Next++)
+    for (int n = 0; n < 1024 && n < Total; n++, Next++)
     {
         if (Next >= Total)
             Next = 0;
@@ -5239,7 +5243,7 @@ static void LobbyScreenTick(ULONGLONG Now)
 static void LobbyTabsTick(ULONGLONG Now)
 {
     static ULONGLONG LastRun = 0;
-    if (Now - LastRun < 16 || !TakeLobbyScanTurn(Now))
+    if (Now - LastRun < 100 || !TakeLobbyScanTurn(Now))
         return;
     LastRun = Now;
 
@@ -5312,7 +5316,7 @@ static void GameThreadTick()
 
     GTickCount++;
     GTickStage = 0;
-    IndexObjectsStep();
+    IndexObjectsStep(Now);
 
     static ULONGLONG LastTurbo = 0, LastKillFeed = 0, LastStorm = 0, LastGliders = 0;
 

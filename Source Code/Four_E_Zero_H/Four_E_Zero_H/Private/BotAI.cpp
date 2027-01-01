@@ -21472,27 +21472,82 @@ namespace BotAI
         LogHudState();
         UpdateHudCounts();
 
-        TrackBotSafety(GameState);
-        TrackBotDamage();
-        TrackBotDamage();
-        RemoveDeadBots();
+        // Expensive bookkeeping does not need to run at the render/game tick rate.
+        // Keep time-sensitive combat and victory checks on every tick, but stagger
+        // player-array maintenance to reduce main-thread work on lower-end CPUs.
+        static ULONGLONG NextSafetyScan = 0;
+        static ULONGLONG NextDamageScan = 0;
+        static ULONGLONG NextDeathSweep = 0;
+        static ULONGLONG NextTeamPass = 0;
+        static ULONGLONG NextCosmeticPass = 0;
+        static ULONGLONG NextLandingPass = 0;
+        static ULONGLONG NextBotSimulation = 0;
+        static ULONGLONG NextHumanDiagnostics = 0;
+        const ULONGLONG TickNowMs = GetTickCount64();
+
+        if (TickNowMs >= NextSafetyScan)
+        {
+            NextSafetyScan = TickNowMs + 100;
+            TrackBotSafety(GameState);
+        }
+
+        if (TickNowMs >= NextDamageScan)
+        {
+            NextDamageScan = TickNowMs + 100;
+            TrackBotDamage();
+        }
+
+        if (TickNowMs >= NextDeathSweep)
+        {
+            NextDeathSweep = TickNowMs + 250;
+            RemoveDeadBots();
+        }
 
         CheckForVictory();
         ApplyDamageProtection();
         RegisterBotsAsAlive();
-        AssignBotTeams();
-        GiveBotPickaxes();
-        GiveBotLoadouts();
+
+        if (TickNowMs >= NextTeamPass)
+        {
+            NextTeamPass = TickNowMs + 1000;
+            AssignBotTeams();
+            GiveBotPickaxes();
+            GiveBotLoadouts();
+        }
+
         ThankAllBots();
-        RenameUnnamedBots();
-        DressUndressedBots();
-        ArmLandedBots(World, GameState);
-        TickMovement(World, GameState, GameMode);
-        TickBotBodies(World, GameState);
-        LogHumanMovementState(GameState);
-        LogHumanMiningReference(GameState);
+
+        if (TickNowMs >= NextCosmeticPass)
+        {
+            NextCosmeticPass = TickNowMs + 1000;
+            RenameUnnamedBots();
+            DressUndressedBots();
+        }
+
+        if (TickNowMs >= NextLandingPass)
+        {
+            NextLandingPass = TickNowMs + 100;
+            ArmLandedBots(World, GameState);
+            TickLandings(World);
+        }
+
+        // Scripted movement/body updates run at up to 30 Hz instead of once per
+        // engine tick. This is a substantial CPU saving while retaining responsive AI.
+        if (TickNowMs >= NextBotSimulation)
+        {
+            NextBotSimulation = TickNowMs + 33;
+            TickMovement(World, GameState, GameMode);
+            TickBotBodies(World, GameState);
+        }
+
+        if (TickNowMs >= NextHumanDiagnostics)
+        {
+            NextHumanDiagnostics = TickNowMs + 500;
+            LogHumanMovementState(GameState);
+            LogHumanMiningReference(GameState);
+        }
+
         TickParachutes(World);
-        TickLandings(World);
     }
 }
 

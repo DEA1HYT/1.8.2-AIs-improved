@@ -1886,6 +1886,15 @@ void AFortPlayerControllerAthena::ServerCheat(UObject* Context, FFrame& Stack)
             return;
         }
 
+        if (command == "rate")
+        {
+            const size_t Space = fullCommand.find(' ');
+            const UEAllocatedString Rest = (Space != UEAllocatedString::npos) ? fullCommand.substr(Space + 1) : UEAllocatedString();
+
+            BotAI::RateCommand(PlayerController, Rest.c_str());
+            return;
+        }
+
         if (command == "train")
         {
             const size_t Space = fullCommand.find(' ');

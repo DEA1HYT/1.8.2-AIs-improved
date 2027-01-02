@@ -8,6 +8,7 @@
 #include "../Public/PlayerIcon.h"
 #include "../Public/RarityPictures.h"
 #include "../Public/CompassPicture.h"
+#include "../Public/ExtraPicture.h"
 #include "../Public/MapServer.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -18,6 +19,7 @@ namespace
     std::atomic<int> GIconHits{ 0 };
     std::atomic<int> GArrowHits{ 0 };
     std::atomic<int> GCompassHits{ 0 };
+    std::atomic<int> GExtraHits{ 0 };
     std::atomic<int> GRarityHits[5]{};
 
     bool SendAll(SOCKET Client, const char* Data, int Size)
@@ -80,6 +82,14 @@ namespace
                     Size = (int)sizeof(kCompass);
                     Type = "image/png";
                     Count = &GCompassHits;
+                }
+
+                if (Line.find("FourEZeroH_extra.png") != std::string::npos)
+                {
+                    Body = (const char*)kExtra;
+                    Size = (int)sizeof(kExtra);
+                    Type = "image/png";
+                    Count = &GExtraHits;
                 }
 
                 const unsigned char* Rarities[5] = { kRarity0, kRarity1, kRarity2, kRarity3, kRarity4 };
@@ -158,6 +168,11 @@ int MapServer::RarityHits(int Rarity)
 int MapServer::CompassHits()
 {
     return GCompassHits;
+}
+
+int MapServer::ExtraHits()
+{
+    return GExtraHits;
 }
 
 int MapServer::ArrowHits()

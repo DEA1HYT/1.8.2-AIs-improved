@@ -5290,6 +5290,67 @@ static void LobbyScreenTick(ULONGLONG Now)
     }
 }
 
+// ---- the Play button ----
+// The game's own Play only shows "Waiting for players to ready up" here, so that message starts our search.
+static bool ShownOnScreen(UObject* Widget)
+{
+    // the widget and every panel and user widget around it
+    for (int Depth = 0; Widget && Depth < 32; Depth++)
+    {
+        auto Visible = Widget->GetFunction("IsVisible");
+        if (Visible)
+        {
+            alignas(16) uint8 Params[0x10] = {};
+            Widget->ProcessEvent((UFunction*)Visible, Params);
+            if (!Params[0])
+                return false;
+        }
+
+        UObject* Parent = nullptr;
+        if (auto Function = Widget->GetFunction("GetParent"))
+            Widget->ProcessEvent((UFunction*)Function, &Parent);
+
+        if (!Parent)
+        {
+            // the top of a widget tree: go on with the user widget that owns it
+            auto Tree = (UObject*)Widget->Outer;
+            auto Owner = Tree ? (UObject*)Tree->Outer : nullptr;
+            if (Owner && Owner->Class && Owner->GetFunction("IsVisible"))
+                Parent = Owner;
+        }
+        Widget = Parent;
+    }
+    return true;
+}
+
+static void PlayButtonSearch(bool bWaiting)
+{
+    static bool bStarted = false;   // this search came from Play
+    static bool bWas = false;
+    static int Gone = 0;
+
+    if (bWaiting)
+    {
+        Gone = 0;
+        if (!bWas && !Matchmaking::IsSearching())
+        {
+            Matchmaking::Search();
+            bStarted = true;
+            CrashLog::Write("matchmaking: searching (Play button)");
+        }
+        bWas = true;
+    }
+    else if (bWas && ++Gone >= 2)   // cancelled in the menu
+    {
+        if (bStarted && Matchmaking::IsSearching())
+        {
+            Matchmaking::Cancel();
+            CrashLog::Write("matchmaking: cancelled (menu)");
+        }
+        bStarted = bWas = false;
+    }
+}
+
 // Takes the Leaderboards and Stats tabs off the top of the lobby, leaving the Lobby tab.
 // They are found by their labels: the button or tab that holds the label is collapsed.
 static void LobbyTabsTick(ULONGLONG Now)
@@ -5302,11 +5363,18 @@ static void LobbyTabsTick(ULONGLONG Now)
     // Apply both lobby changes together on the first available lobby scan.
     LobbyScreenTick(Now);
 
+    bool bWaiting = false;
+
     for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"TextBlock"); }))
     {
         auto Object = (UObject*)Item;
         if (!Object || !Object->Class || Object->IsDefaultObject())
             continue;
+
+        const int32 TextOffset = ReflectedOffset((const UObject*)Object, "Text");
+        if (!bWaiting && TextOffset >= 0 &&
+            Lowered(TextToWide(GetFromOffset<FText>((const UObject*)Object, (uint32)TextOffset))).find(L"players to ready up") != std::wstring::npos)
+            bWaiting = ShownOnScreen(Object);
 
         // The nearest button or tab around the text. The cheap checks come first.
         UObject* Button = nullptr;
@@ -5340,6 +5408,10 @@ static void LobbyTabsTick(ULONGLONG Now)
             Button->ProcessEvent((UFunction*)Function, &Collapsed);
         }
     }
+
+    // only in the menu: a match has a connection
+    auto World = UWorld::GetWorld();
+    PlayButtonSearch(bWaiting && World && !World->NetDriver);
 }
 
 // The client fires the gun, so it needs the same stats as the server.

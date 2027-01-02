@@ -4,6 +4,8 @@
 #include "../Public/BuildingContainer.h"
 #include "../Public/FortGameMode.h"
 #include "../Public/FortKismetLibrary.h"
+#include "../Public/LootControl.h"
+#include "../Public/Nocturno.h"
 
 struct FFortLootLevelData
 {
@@ -116,13 +118,22 @@ void UFortLootPackage::SetupLDSForPackage(TArray<FFortItemEntry*>& LootDrops, SD
                 continue;
         }
 
+        // No Scoped AR or Tactical SMG from any loot: chests, floor, supply drops, vending or bots.
+        if (auto Def = Val->ItemDefinition.Get())
+        {
+            const auto DefName = Def->Name.ToString();
+            if (strstr(DefName.c_str(), "WID_Assault_Surgical_Athena") != nullptr ||
+                strstr(DefName.c_str(), "WID_Pistol_Scavenger_Athena") != nullptr)
+                continue;
+        }
+
         LPGroups.Add(Val);
     }
 
     if (LPGroups.Num() == 0)
         return;
 
-    auto LootPackage = PickWeighted(LPGroups, [](float Total) { return ((float)rand() / 32767.f) * Total; });
+    auto LootPackage = LootControl::Pick(LPGroups, TierGroup);
     if (!LootPackage)
         return;
 
@@ -296,6 +307,51 @@ void UFortLootPackage::SetupLDSForPackage(TArray<FFortItemEntry*>& LootDrops, SD
     LPGroups.Free();
 }
 
+// Now and then a chest's gun is swapped for the Nocturno, and its ammo for medium bullets.
+static void AddNocturno(TArray<FFortItemEntry*>& LootDrops)
+{
+    if (rand() % 100 >= Nocturno::kChestPercent)
+        return;
+
+    static auto Gun = FindObject<UFortItemDefinition>(L"/Game/Items/Weapons/Ranged/Assault/Auto_High/WID_Assault_Auto_Founders_SR_Ore_T05.WID_Assault_Auto_Founders_SR_Ore_T05");
+    static auto Base = FindObject<UFortItemDefinition>(L"/Game/Athena/Items/Weapons/WID_Assault_AutoHigh_Athena_SR_Ore_T03.WID_Assault_AutoHigh_Athena_SR_Ore_T03");
+    static auto Medium = FindObject<UFortItemDefinition>(L"AthenaAmmoDataBulletsMedium");
+
+    if (!Nocturno::Apply(Gun, Base))
+    {
+        static bool bReported = false;
+        if (!bReported)
+        {
+            bReported = true;
+            printf("Nocturno not added: gun=%d base=%d\n", Gun != nullptr, Base != nullptr);
+        }
+        return;
+    }
+
+    bool bGun = false, bAmmo = false;
+    for (auto& Drop : LootDrops)
+    {
+        if (!Drop || !Drop->ItemDefinition)
+            continue;
+
+        const std::string Name = Drop->ItemDefinition->Name.ToString().c_str();
+        const bool bSwapGun = !bGun && Name.rfind("WID_", 0) == 0;
+        const bool bSwapAmmo = !bAmmo && Medium && Name.rfind("AthenaAmmo", 0) == 0;
+        if (!bSwapGun && !bSwapAmmo)
+            continue;
+
+        free(Drop);
+        Drop = AFortInventory::MakeItemEntry(bSwapGun ? Gun : Medium, bSwapGun ? 1 : 30, 0);
+        bGun |= bSwapGun;
+        bAmmo |= bSwapAmmo;
+    }
+
+    if (!bGun)
+        LootDrops.Add(AFortInventory::MakeItemEntry(Gun, 1, 0));
+    if (!bAmmo && Medium)
+        LootDrops.Add(AFortInventory::MakeItemEntry(Medium, 30, 0));
+}
+
 void UFortLootPackage::ChooseLootForContainer(TArray<FFortItemEntry*>& LootDrops, FName TierGroup, int LootTier, int WorldLevel, ABuildingContainer* Container)
 {
     TArray<FFortLootTierData*> TierDataGroups{};
@@ -405,6 +461,9 @@ void UFortLootPackage::ChooseLootForContainer(TArray<FFortItemEntry*>& LootDrops
         SpawnedItems += NumMap[CurrentCategory];
         CurrentCategory++;
     }
+
+    if (LootControl::LocationOf(TierGroup) == LootControl::Chests)
+        AddNocturno(LootDrops);
     TierDataGroups.Free();
 }
 
@@ -467,6 +526,22 @@ bool UFortLootPackage::SpawnLootHook(ABuildingContainer* Container)
     {
         AFortInventory::SpawnPickup(Container, *LootDrop);
         free(LootDrop);
+    }
+
+    // Ammo boxes can occasionally contain the Zapotron's otherwise rare ammo.
+    static auto AmmoCrateClass = FindObject<UClass>(L"/Game/Building/ActorBlueprints/Containers/Tiered_Short_Ammo_3_Parent.Tiered_Short_Ammo_3_Parent_C");
+    if (AmmoCrateClass && Container->IsA(AmmoCrateClass) && (rand() % 100) < 25)
+    {
+        static auto EnergyCells = FindObject<UFortItemDefinition>(L"AthenaAmmoDataEnergyCell");
+        if (EnergyCells)
+        {
+            auto EnergyCellEntry = AFortInventory::MakeItemEntry(EnergyCells, 6, 0);
+            if (EnergyCellEntry)
+            {
+                AFortInventory::SpawnPickup(Container, *EnergyCellEntry);
+                free(EnergyCellEntry);
+            }
+        }
     }
 
     Container->bAlreadySearched = true;

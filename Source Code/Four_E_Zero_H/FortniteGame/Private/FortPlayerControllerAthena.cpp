@@ -279,7 +279,7 @@ void AFortPlayerControllerAthena::ServerAcknowledgePossession(UObject* Context, 
 
     if (Num == 0)
     {
-        static auto SmartItemDefClass = FindClass("FortSmartBuildingItemDefinition");
+        // BR players start with only their pickaxe and building tools; weapons, heals, ammo and materials come from world loot.
         static bool HasCosmeticLoadoutPC = PlayerController->HasCosmeticLoadoutPC();
         static bool HasCustomizationLoadout = PlayerController->HasCustomizationLoadout();
 
@@ -303,7 +303,7 @@ void AFortPlayerControllerAthena::ServerAcknowledgePossession(UObject* Context, 
                 PlayerController->WorldInventory->GiveItem(DefaultPickaxe);
         }
 
-        if (GameMode->StartingItems.Num() == 0 || VersionInfo.FortniteVersion < 3.0)
+        if (PlayerController->WorldInventory)
         {
             static auto WallBuild = FindObject<UFortItemDefinition>(L"/Game/Items/Weapons/BuildingTools/BuildingItemData_Wall.BuildingItemData_Wall");
             static auto FloorBuild = FindObject<UFortItemDefinition>(L"/Game/Items/Weapons/BuildingTools/BuildingItemData_Floor.BuildingItemData_Floor");
@@ -338,33 +338,7 @@ void AFortPlayerControllerAthena::ServerAcknowledgePossession(UObject* Context, 
             }
         }
 
-        {
-            static bool bReportedStartingItems = false;
-            std::string Listed;
 
-            for (int i = 0; i < GameMode->StartingItems.Num(); i++)
-            {
-                auto& StartingItem = GameMode->StartingItems.Get(i, FItemAndCount::Size());
-
-                if (!bReportedStartingItems)
-                {
-                    if (!Listed.empty())
-                        Listed += ", ";
-                    Listed += ItemShortName(StartingItem.Item) + " x" + std::to_string(StartingItem.Count);
-                }
-
-                if (StartingItem.Item && StartingItem.Count && (!SmartItemDefClass || !StartingItem.Item->IsA(SmartItemDefClass)) &&
-                    !InventoryHasItem(PlayerController->WorldInventory, StartingItem.Item))
-                    PlayerController->WorldInventory->GiveItem(StartingItem.Item, StartingItem.Count);
-            }
-
-            if (!bReportedStartingItems)
-            {
-                bReportedStartingItems = true;
-                printf("[INV] The game's own starting items (%d): %s\n", GameMode->StartingItems.Num(), Listed.empty() ? "none" : Listed.c_str());
-                fflush(stdout);
-            }
-        }
 
         UFortKismetLibrary::UpdatePlayerCustomCharacterPartsVisualization(PlayerController->PlayerState);
         if (!UFortKismetLibrary::UpdatePlayerCustomCharacterPartsVisualization__Ptr && ApplyCharacterCustomization)
@@ -383,180 +357,9 @@ void AFortPlayerControllerAthena::ServerAcknowledgePossession(UObject* Context, 
             for (auto& AbilitySet : AFortGameMode::AbilitySets)
                 PlayerController->PlayerState->AbilitySystemComponent->GiveAbilitySet(AbilitySet);
     }
-    else if (FConfiguration::bLateGame && (!FConfiguration::bKeepInventory || FConfiguration::bLateGame))
-    {
-        auto Shotgun = LateGame::GetShotgun();
-        auto AssaultRifle = LateGame::GetAssaultRifle();
-        auto Sniper = LateGame::GetUtility();
-        auto Heal = LateGame::GetHeal();
-        auto HealSlot2 = LateGame::GetHeal();
 
-        int ShotgunClipSize = 0;
-        int AssaultRifleClipSize = 0;
-        int SniperClipSize = 0;
-        int HealClipSize = 0;
-        int HealSlot2ClipSize = 0;
 
-        if (auto Weapon = Shotgun.Item->IsA<UFortGadgetItemDefinition>() ? ((UFortGadgetItemDefinition*)Shotgun.Item)->GetWeaponItemDefinition() : Shotgun.Item->Cast<UFortWeaponItemDefinition>())
-            ShotgunClipSize = AFortInventory::GetStats(Weapon)->ClipSize;
-        if (auto Weapon = AssaultRifle.Item->IsA<UFortGadgetItemDefinition>() ? ((UFortGadgetItemDefinition*)AssaultRifle.Item)->GetWeaponItemDefinition() : AssaultRifle.Item->Cast<UFortWeaponItemDefinition>())
-            AssaultRifleClipSize = AFortInventory::GetStats(Weapon)->ClipSize;
-        if (auto Weapon = Sniper.Item->IsA<UFortGadgetItemDefinition>() ? ((UFortGadgetItemDefinition*)Sniper.Item)->GetWeaponItemDefinition() : Sniper.Item->Cast<UFortWeaponItemDefinition>())
-            SniperClipSize = AFortInventory::GetStats(Weapon)->ClipSize;
-        if (auto Weapon = Heal.Item->IsA<UFortGadgetItemDefinition>() ? ((UFortGadgetItemDefinition*)Heal.Item)->GetWeaponItemDefinition() : Heal.Item->Cast<UFortWeaponItemDefinition>())
-            HealClipSize = AFortInventory::GetStats(Weapon)->ClipSize;
-        if (auto Weapon = HealSlot2.Item->IsA<UFortGadgetItemDefinition>() ? ((UFortGadgetItemDefinition*)HealSlot2.Item)->GetWeaponItemDefinition() : HealSlot2.Item->Cast<UFortWeaponItemDefinition>())
-            HealSlot2ClipSize = AFortInventory::GetStats(Weapon)->ClipSize;
 
-        PlayerController->WorldInventory->GiveItem(LateGame::GetResource(EFortResourceType::Wood), 500);
-        PlayerController->WorldInventory->GiveItem(LateGame::GetResource(EFortResourceType::Stone), 500);
-        PlayerController->WorldInventory->GiveItem(LateGame::GetResource(EFortResourceType::Metal), 500);
-
-        PlayerController->WorldInventory->GiveItem(LateGame::GetAmmo(EAmmoType::Assault), 250);
-        PlayerController->WorldInventory->GiveItem(LateGame::GetAmmo(EAmmoType::Shotgun), 50);
-        PlayerController->WorldInventory->GiveItem(LateGame::GetAmmo(EAmmoType::Submachine), 400);
-        PlayerController->WorldInventory->GiveItem(LateGame::GetAmmo(EAmmoType::Rocket), 6);
-        PlayerController->WorldInventory->GiveItem(LateGame::GetAmmo(EAmmoType::Sniper), 20);
-
-        PlayerController->WorldInventory->GiveItem(Shotgun.Item, Shotgun.Count, ShotgunClipSize);
-        PlayerController->WorldInventory->GiveItem(AssaultRifle.Item, AssaultRifle.Count, AssaultRifleClipSize);
-        PlayerController->WorldInventory->GiveItem(Sniper.Item, Sniper.Count, SniperClipSize);
-        PlayerController->WorldInventory->GiveItem(Heal.Item, Heal.Count, HealClipSize);
-        PlayerController->WorldInventory->GiveItem(HealSlot2.Item, HealSlot2.Count, HealSlot2ClipSize);
-    }
-
-    static std::set<AFortPlayerControllerAthena*> GivenCustomLoadout;
-
-    const bool bFirstKit = GivenCustomLoadout.find(PlayerController) == GivenCustomLoadout.end();
-
-    if (PlayerController->WorldInventory && (bFirstKit || Num == 0))
-    {
-        GivenCustomLoadout.insert(PlayerController);
-
-        if (!bFirstKit)
-        {
-            printf("[INV] The player is on a new pawn with an EMPTY inventory -- something cleared it on the way. Pickaxe, building pieces and kit given again.\n");
-            fflush(stdout);
-        }
-
-        auto FindDef = [](const wchar_t* shortName) -> const UFortItemDefinition*
-        {
-            std::wstring n(shortName);
-
-            if (!n.empty() && n[0] == L'/')
-                return (const UFortItemDefinition*)FindObject(n.c_str(), UObject::StaticClass());
-
-            static const wchar_t* folders[] = {
-                L"/Game/Athena/Items/Weapons/", L"/Game/Items/Weapons/", L"/Game/Athena/Items/Consumables/", L"/Game/Items/ResourcePickups/", L"/Game/Athena/Items/Ammo/", L"/Game/Items/Ammo/",
-                L"/Game/Athena/Items/",         L"/Game/Items/",
-            };
-
-            std::wstring direct = n + L"." + n;
-            if (auto found = (const UFortItemDefinition*)FindObject(direct.c_str(), UObject::StaticClass()))
-                return found;
-
-            for (auto f : folders)
-            {
-                std::wstring full = std::wstring(f) + n + L"." + n;
-                if (auto found = (const UFortItemDefinition*)FindObject(full.c_str(), UObject::StaticClass()))
-                    return found;
-            }
-
-            if (auto found = (const UFortItemDefinition*)FindObject(shortName, UObject::StaticClass()))
-                return found;
-
-            std::string narrow(n.begin(), n.end());
-            return TUObjectArray::FindObject<UFortItemDefinition>(narrow.c_str());
-        };
-
-        auto ClipOf = [](const UFortItemDefinition* Def) -> int
-        {
-            if (!Def)
-                return 0;
-            auto Weapon = Def->IsA<UFortGadgetItemDefinition>() ? ((UFortGadgetItemDefinition*)Def)->GetWeaponItemDefinition() : Def->Cast<UFortWeaponItemDefinition>();
-            if (!Weapon)
-                return 0;
-            auto Stats = AFortInventory::GetStats(Weapon);
-            return Stats ? Stats->ClipSize : 0;
-        };
-
-        struct Entry
-        {
-            const wchar_t* name;
-            int count;
-            int ammoOverride;
-
-            const wchar_t* standIn;
-        };
-        static const Entry Loadout[] = {
-            { L"WID_Assault_Stark_Athena_SR_Ore_T03",    1,   0, L"WID_Assault_AutoHigh_Athena_SR_Ore_T03" },          
-            { L"WID_Shotgun_Standard_Athena_SR_Ore_T03", 1,   0, L"WID_Shotgun_Standard_Athena_UC_Ore_T03" },          
-            { L"WID_Sniper_Heavy_Athena_SR_Ore_T03",     1,   0, L"WID_Sniper_BoltAction_Scope_Athena_SR_Ore_T03" },   
-
-            { L"WID_Boss_Adventure_GH",                1,   0, nullptr },                                          
-            { L"Athena_ChillBronco",                     6,   0, L"/Game/Athena/Items/Consumables/PurpleStuff/Athena_PurpleStuff.Athena_PurpleStuff" },   
-
-            { L"AthenaAmmoDataBulletsMedium",            300, 0, nullptr },
-            { L"AthenaAmmoDataShells",                   100, 0, nullptr },
-            { L"AthenaAmmoDataBulletsLight",             300, 0, nullptr },
-            { L"AthenaAmmoDataBulletsHeavy",             30,  0, nullptr },
-            { L"AmmoDataRockets",                        8,   0, nullptr },
-
-            { L"WoodItemData",                           10,  0, nullptr },
-            { L"StoneItemData",                          10,  0, nullptr },
-            { L"MetalItemData",                          10,  0, nullptr },
-        };
-
-        BotAI::EnsureWeaponHotfixes();
-
-        static bool bReportedStandIns = false;
-        std::string StandInsUsed;
-
-        for (auto& e : Loadout)
-        {
-            auto Def = FindDef(e.name);
-            int Count = e.count;
-
-            if (!Def && e.standIn)
-            {
-                Def = FindDef(e.standIn);
-
-                if (Def)
-                {
-                    
-                    const int MaxStack = Def->GetMaxStackSize();
-                    if (MaxStack > 0 && Count > MaxStack)
-                        Count = MaxStack;
-                }
-
-                if (!bReportedStandIns)
-                {
-                    std::wstring Wide(e.name);
-                    if (!StandInsUsed.empty())
-                        StandInsUsed += "; ";
-                    StandInsUsed += std::string(Wide.begin(), Wide.end()) + " -> " + (Def ? ItemShortName(Def) : std::string("(stand-in not found either)"));
-                }
-            }
-
-            if (Def)
-            {
-                int loaded = (e.ammoOverride > 0) ? e.ammoOverride : ClipOf(Def);
-                PlayerController->WorldInventory->GiveItem(Def, Count, loaded);
-            }
-            else
-            {
-                std::wstring cmd = L"cheat giveitem " + std::wstring(e.name) + L" " + std::to_wstring(e.count);
-                UKismetSystemLibrary::ExecuteConsoleCommand(UWorld::GetWorld(), FString(cmd.c_str()), PlayerController);
-            }
-        }
-
-        if (!bReportedStandIns && !StandInsUsed.empty())
-        {
-            bReportedStandIns = true;
-            printf("[INV] Kit items this build does not have, and what was given instead: %s\n", StandInsUsed.c_str());
-            fflush(stdout);
-        }
-    }
 
     {
         static std::map<void*, int> Possessions;
@@ -927,6 +730,8 @@ void AFortPlayerControllerAthena::ServerCreateBuildingActor(UObject* Context, FF
             return;
     }
 
+    BotAI::NoteBuildGrid(BuildingClass->GetDefaultObj(), BuildLoc);
+
     for (auto& RemoveBuilding : RemoveBuildings)
         RemoveBuilding->K2_DestroyActor();
     RemoveBuildings.Free();
@@ -956,6 +761,16 @@ void AFortPlayerControllerAthena::ServerCreateBuildingActor(UObject* Context, FF
 
     if (Building->HasTeamIndex())
         Building->TeamIndex = Building->Team;
+
+    {
+        auto Builder = (AFortPlayerStateAthena*)PlayerController->PlayerState;
+        BotAI::NotePlayerBuild((AActor*)Building, const_cast<UClass*>(static_cast<const UClass*>(BuildingClass)), BuildLoc,
+            Builder->HasTeamIndex() ? (int)Builder->TeamIndex : -1, !(Builder->HasbIsABot() && Builder->bIsABot));
+
+        if (!(Builder->HasbIsABot() && Builder->bIsABot))
+            BotAI::TrainPiece(PlayerController, (AActor*)Building, const_cast<UClass*>(static_cast<const UClass*>(BuildingClass)), BuildLoc,
+                BuildRot.Yaw, (bool)bMirrored);
+    }
 
     {
         static int GBuildLogCount = 0;
@@ -1695,6 +1510,7 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
 
             auto Health = KillerPawn->GetHealth();
             auto Shield = KillerPawn->GetShield();
+            const float OldShield = (float)Shield;
             float Remaining = (float)FConfiguration::SiphonAmount;
 
             if (Health < 100.f)
@@ -1712,7 +1528,7 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
             }
 
             KillerPawn->SetHealth(Health);
-            KillerPawn->SetShield(Shield);
+            BotAI::GiveShield(KillerPawn, OldShield, (float)Shield);
         }
 
         if (VersionInfo.FortniteVersion < 6)
@@ -2004,6 +1820,10 @@ void AFortPlayerControllerAthena::ServerCheat(UObject* Context, FFrame& Stack)
     _help:
         PlayerController->ClientMessage(FString(LR"(Command List:
     cheat startaircraft - Starts the battle bus
+    cheat train <90s|rush|skybase> - Records your builds so the bots learn them
+    cheat train stop - Stops recording
+    cheat train clear <90s|rush|skybase> - Forgets a style (owner only)
+    cheat spawnbot - Spawns a bot in front of you
     cheat skipsafezone - Skips to the next safe zone
     cheat startshrinksafezone - Starts shrinking the safe zone
     cheat enable zone management - Unlocks pausing and resuming the zone
@@ -2063,6 +1883,15 @@ void AFortPlayerControllerAthena::ServerCheat(UObject* Context, FFrame& Stack)
             const UEAllocatedString Text = (Space != UEAllocatedString::npos) ? fullCommand.substr(Space + 1) : UEAllocatedString();
 
             BotAI::LogFromClient(PlayerController, Text.c_str());
+            return;
+        }
+
+        if (command == "train")
+        {
+            const size_t Space = fullCommand.find(' ');
+            const UEAllocatedString Rest = (Space != UEAllocatedString::npos) ? fullCommand.substr(Space + 1) : UEAllocatedString();
+
+            BotAI::TrainCommand(PlayerController, Rest.c_str());
             return;
         }
 
@@ -2519,7 +2348,22 @@ void AFortPlayerControllerAthena::ServerCheat(UObject* Context, FFrame& Stack)
         }
         else if (command == "spawnbot" || command == "spawnbots")
         {
-            PlayerController->ClientMessage(FString(L"This command is disabled."), FName(), 1.f);
+            auto Pawn = PlayerController->Pawn;
+            if (!Pawn || PlayerController->IsInAircraft())
+            {
+                PlayerController->ClientMessage(FString(L"You need to be on the ground or in the air to spawn a bot."), FName(), 1.f);
+                return;
+            }
+
+            FVector Forward = Pawn->GetActorForwardVector();
+            Forward.Z = 0.0f;
+            Forward.Normalize();
+
+            FVector Spot = Pawn->K2_GetActorLocation() + Forward * 500.f;
+            Spot.Z += 100.f;   // a little up, so that it does not start inside the ground
+
+            const bool bSpawned = BotAI::SpawnBots(Spot, 1, 0.f, L"", &Spot) == 1;
+            PlayerController->ClientMessage(FString(bSpawned ? L"Spawned a bot!" : L"Could not spawn a bot there."), FName(), 1.f);
         }
         else if (command == "startevent")
         {

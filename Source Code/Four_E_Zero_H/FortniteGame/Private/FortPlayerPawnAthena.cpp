@@ -68,6 +68,7 @@ void AFortPlayerPawnAthena::ServerHandlePickupInfo(UObject* Context, FFrame& Sta
     bool bTrySwapWithWeapon;
     bool bUseRequestedSwap;
     bool bPlayPickupSound;
+    bool bIsAutoPickup;
     FGuid SwapWithItem;
     float FlyTime;
     FVector Direction;
@@ -81,6 +82,7 @@ void AFortPlayerPawnAthena::ServerHandlePickupInfo(UObject* Context, FFrame& Sta
         bTrySwapWithWeapon = Params.bTrySwapWithWeapon;
         bUseRequestedSwap = Params.bUseRequestedSwap;
         bPlayPickupSound = Params.bPlayPickupSound;
+        bIsAutoPickup = Params.bIsAutoPickup;
         SwapWithItem = Params.SwapWithItem;
         FlyTime = Params.FlyTime;
         Direction = *(FVector*)&Params.Direction;
@@ -92,6 +94,7 @@ void AFortPlayerPawnAthena::ServerHandlePickupInfo(UObject* Context, FFrame& Sta
         bTrySwapWithWeapon = Params.bTrySwapWithWeapon;
         bUseRequestedSwap = Params.bUseRequestedSwap;
         bPlayPickupSound = Params.bPlayPickupSound;
+        bIsAutoPickup = Params.bIsAutoPickup;
         SwapWithItem = Params.SwapWithItem;
         FlyTime = Params.FlyTime;
         Direction = *(FVector*)&Params.Direction;
@@ -99,7 +102,7 @@ void AFortPlayerPawnAthena::ServerHandlePickupInfo(UObject* Context, FFrame& Sta
     Stack.IncrementCode();
     auto Pawn = (AFortPlayerPawnAthena*)Context;
 
-    if (!Pawn || !Pickup || Pickup->bPickedUp)
+    if (!Pawn || !Pickup || Pickup->bPickedUp || bIsAutoPickup)
         return;
 
     if (bUseRequestedSwap && Pawn->CurrentWeapon && AFortInventory::IsPrimaryQuickbar(((AFortWeapon*)Pawn->CurrentWeapon)->WeaponData) &&
@@ -263,31 +266,7 @@ void AFortPlayerPawnAthena::OnCapsuleBeginOverlap_(UObject* Context, FFrame& Sta
 
     auto Pawn = (AFortPlayerPawnAthena*)Context;
 
-    static auto FortPCClass = FindClass("FortPlayerController");
-
-    if (!Pawn || !Pawn->Controller || !Pawn->Controller->IsA(FortPCClass))
-        return callOG(Pawn, Stack.GetCurrentNativeFunction(), OnCapsuleBeginOverlap, OverlappedComp, OtherActor, OtherComp, OtherBodyIndex, bFromSweep, SweepResult);
-
-    auto Pickup = OtherActor->Cast<AFortPickupAthena>();
-    if (!Pickup || !Pickup->PrimaryPickupItemEntry.ItemDefinition || !((AFortPlayerControllerAthena*)Pawn->Controller)->WorldInventory)
-        return callOG(Pawn, Stack.GetCurrentNativeFunction(), OnCapsuleBeginOverlap, OverlappedComp, OtherActor, OtherComp, OtherBodyIndex, bFromSweep, SweepResult);
-
-    auto MaxStack = Pickup->PrimaryPickupItemEntry.ItemDefinition->GetMaxStackSize();
-    auto itemEntry = ((AFortPlayerControllerAthena*)Pawn->Controller)->WorldInventory->Inventory.ReplicatedEntries.Search([&](FFortItemEntry& entry) {
-        return entry.ItemDefinition == Pickup->PrimaryPickupItemEntry.ItemDefinition && entry.Count <= MaxStack;
-    }, FFortItemEntry::Size());
-
-    if (Pickup && Pickup->PawnWhoDroppedPickup != Pawn)
-    {
-        if ((!itemEntry && ((Pickup->PrimaryPickupItemEntry.ItemDefinition->HasbForceAutoPickup() &&
-                             (Pickup->PrimaryPickupItemEntry.ItemDefinition->HasbForceAutoPickup()
-                                  ? Pickup->PrimaryPickupItemEntry.ItemDefinition->bForceAutoPickup
-                                  : (Pickup->PrimaryPickupItemEntry.ItemDefinition->GetPickupComponent() ? Pickup->PrimaryPickupItemEntry.ItemDefinition->GetPickupComponent()->bForceAutoPickup : false))) ||
-                            !AFortInventory::IsPrimaryQuickbar(Pickup->PrimaryPickupItemEntry.ItemDefinition))) ||
-            (itemEntry && itemEntry->Count < MaxStack))
-            Pawn->ServerHandlePickup(Pickup, Pickup->PickupLocationData.FlyTime, FVector(), true);
-    }
-
+    // No auto pickup: walking over an item does nothing here. Players press the pickup key.
     return callOG(Pawn, Stack.GetCurrentNativeFunction(), OnCapsuleBeginOverlap, OverlappedComp, OtherActor, OtherComp, OtherBodyIndex, bFromSweep, SweepResult);
 }
 

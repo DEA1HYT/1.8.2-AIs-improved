@@ -2,6 +2,7 @@
 #include "../../../Four_E_Zero_H/Four_E_Zero_H/Public/Configuration.h"
 #include "../Public/Client.h"
 #include <thread>
+#include "../Public/CrashLog.h"
 
 void ForceIris(uintptr_t IrisBool)
 {
@@ -28,10 +29,16 @@ void Main()
 {
 
 
+    CrashLog::Start();
+    if (auto Target = (void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtTerminateProcess"))
+        Hooking::Hook(Target, (void*)CrashLog::TerminateHook, CrashLog::TerminateOG);
+
+    CrashLog::Write("step: reading the game");
     SDK::Init();
+    CrashLog::Write("step: game version %.2f", (double)VersionInfo.FortniteVersion);
 
     {
-        const double expected = 1.82;
+        const double expected = 1.72;
         const double got = VersionInfo.FortniteVersion;
         if (got < 0.01 || (got < expected - 0.005) || (got > expected + 0.005))
             ExitProcess(0);
@@ -87,7 +94,9 @@ void Main()
         UKismetSystemLibrary::ExecuteConsoleCommand(UWorld::GetWorld(), FString(L"Fort.MME.Sliding 0"), nullptr);
     }
 
+    CrashLog::Write("step: starting the client");
     Client::Init();
+    CrashLog::Write("step: client started");
 
     return;
 }

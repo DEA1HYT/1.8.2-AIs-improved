@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "../Public/Admin.h"
 #include "../Public/GUI.h"
 #include "../../FortniteGame/Public/BattleRoyaleGamePhaseLogic.h"
 #include "../../FortniteGame/Public/BuildingSMActor.h"
@@ -8,10 +9,13 @@
 #include "../Public/BotAI.h"
 #include "../Public/Configuration.h"
 #include "../Public/Events.h"
+#include "../../FortniteGame/Public/LootControl.h"
 #include <d3d11.h>
+#include <commdlg.h>
 #include <fstream>
 #include <sstream>
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "comdlg32.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -44,6 +48,174 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 auto WindowWidth = 533;
 auto WindowHeight = 400;
+
+static void DrawLootPool()
+{
+    static int Where = 0;
+    static char Filter[64] = "";
+    bool bChanged = false;
+
+    ImGui::Separator();
+    ImGui::Text("Loot pool (100%% = normal, 0%% = removed)");
+    ImGui::Combo("Location", &Where, LootControl::LocationNames, LootControl::LocationCount);
+    ImGui::InputText("Search", Filter, sizeof(Filter));
+
+    {
+        std::lock_guard<std::mutex> Guard(LootControl::Lock);
+
+        if (LootControl::Items.empty())
+        {
+            ImGui::TextWrapped("The item list appears once the server has loaded its loot tables.");
+            return;
+        }
+
+        auto Lower = [](std::string Text)
+        {
+            for (auto& Ch : Text)
+                Ch = (char)tolower((unsigned char)Ch);
+            return Text;
+        };
+        const std::string Wanted = Lower(Filter);
+
+        ImGui::BeginChild("LootList", ImVec2(0, 200), ImGuiChildFlags_Borders);
+        for (auto& [Key, Item] : LootControl::Items)
+        {
+            if (!Wanted.empty() && Lower(Item.Label).find(Wanted) == std::string::npos)
+                continue;
+
+            ImGui::PushID(Key);
+            bool bIn = Item.Rate[Where] > 0;
+            if (ImGui::Checkbox("##in", &bIn))
+            {
+                Item.Rate[Where] = bIn ? 100 : 0;
+                bChanged = true;
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted(Item.Label.c_str());
+            ImGui::SliderInt("##rate", &Item.Rate[Where], 0, 500, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+            bChanged |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+
+        if (ImGui::Button("Reset this location"))
+        {
+            for (auto& [_, Item] : LootControl::Items)
+                Item.Rate[Where] = 100;
+            bChanged = true;
+        }
+    }
+
+    // Saving takes the lock itself, so it happens after the guard is gone.
+    if (bChanged)
+        LootControl::Save();
+}
+
+static bool PickSettingsFile(HWND Owner, bool bSave, wchar_t (&Path)[MAX_PATH])
+{
+    OPENFILENAMEW Dialog{};
+    Dialog.lStructSize = sizeof(Dialog);
+    Dialog.hwndOwner = Owner;
+    Dialog.lpstrFilter = L"Server settings (*.txt)\0*.txt\0All files\0*.*\0";
+    Dialog.lpstrFile = Path;
+    Dialog.nMaxFile = MAX_PATH;
+    Dialog.lpstrDefExt = L"txt";
+    // NOCHANGEDIR: Restart relies on the game's working folder staying put.
+    Dialog.Flags = OFN_NOCHANGEDIR | (bSave ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+
+    return bSave ? GetSaveFileNameW(&Dialog) : GetOpenFileNameW(&Dialog);
+}
+
+static const char* ExportSettings(HWND Owner)
+{
+    wchar_t Path[MAX_PATH] = L"ServerSettings.txt";
+    if (!PickSettingsFile(Owner, true, Path))
+        return "";
+
+    std::ofstream Out(Path, std::ios::trunc);
+    Out << "TeamSize " << FConfiguration::TeamSize << '\n'
+        << "SquadFill " << (int)FConfiguration::bSquadFill << '\n'
+        << "BotTeammates " << (int)FConfiguration::bBotTeammates << '\n'
+        << "SniperNoSpread " << (int)FConfiguration::bSniperNoSpread << '\n'
+        << "GunsLessAccurate " << (int)FConfiguration::bGunsLessAccurate << '\n'
+        << "LateGame " << (int)FConfiguration::bLateGame << '\n'
+        << "AutoRestart " << (int)Admin::bAutoRestart << '\n'
+        << "BotDifficulty " << FConfiguration::BotDifficulty << '\n'
+        << "BotCount " << FConfiguration::BotCount << '\n'
+        << "BotsPerWave " << FConfiguration::AutoFillBatchSize << '\n'
+        << "SecondsPerWave " << FConfiguration::AutoFillIntervalSeconds << '\n'
+        << "InfiniteMats " << (int)FConfiguration::bInfiniteMats << '\n'
+        << "InfiniteAmmo " << (int)FConfiguration::bInfiniteAmmo << '\n'
+        << "KeepInventory " << (int)FConfiguration::bKeepInventory << '\n'
+        << "Siphon " << FConfiguration::SiphonAmount << '\n'
+        << "TickRate " << FConfiguration::MaxTickRate << '\n';
+    LootControl::Write(Out, LootControl::Current(), "loot ");
+
+    Out.close();
+    return Out ? "Exported" : "Export failed";
+}
+
+static const char* ImportSettings(HWND Owner, bool bBeforeMatch)
+{
+    wchar_t Path[MAX_PATH] = L"";
+    if (!PickSettingsFile(Owner, false, Path))
+        return "";
+
+    std::ifstream In(Path);
+    std::map<std::string, int> Values;
+    LootControl::FRates Loot;
+    std::string Line;
+    while (std::getline(In, Line))
+    {
+        std::istringstream Stream(Line);
+        std::string Key;
+        int Value = 0;
+        if (!(Stream >> Key))
+            continue;
+
+        if (Key == "loot")
+            LootControl::ParseRateLine(Stream, Loot);
+        else if (Stream >> Value)
+            Values[Key] = Value;
+    }
+
+    if (!Values.count("BotCount"))
+        return "Not a settings file";
+
+    auto Get = [&](const char* Key, int Now, int Low, int High)
+    {
+        auto Found = Values.find(Key);
+        return Found == Values.end() ? Now : (Found->second < Low ? Low : (Found->second > High ? High : Found->second));
+    };
+
+    // Mode and Lategame are locked once a match is running, the same as their controls.
+    if (bBeforeMatch)
+    {
+        const int Team = Get("TeamSize", FConfiguration::TeamSize, 1, 4);
+        if (Team == 1 || Team == 2 || Team == 4)
+            FConfiguration::TeamSize = Team;
+        FConfiguration::bSquadFill = Get("SquadFill", FConfiguration::bSquadFill, 0, 1) != 0;
+        FConfiguration::bBotTeammates = Get("BotTeammates", FConfiguration::bBotTeammates, 0, 1) != 0;
+        FConfiguration::bLateGame = Get("LateGame", FConfiguration::bLateGame, 0, 1) != 0;
+    }
+
+    Admin::bAutoRestart = Get("AutoRestart", Admin::bAutoRestart, 0, 1) != 0;
+    FConfiguration::BotDifficulty = Get("BotDifficulty", FConfiguration::BotDifficulty, 0, 5);
+    FConfiguration::ApplyBotDifficulty();
+    FConfiguration::BotCount = Get("BotCount", FConfiguration::BotCount, 1, 99);
+    FConfiguration::AutoFillBatchSize = Get("BotsPerWave", FConfiguration::AutoFillBatchSize, 1, 10);
+    FConfiguration::AutoFillIntervalSeconds = Get("SecondsPerWave", FConfiguration::AutoFillIntervalSeconds, 1, 10);
+    FConfiguration::bInfiniteMats = Get("InfiniteMats", FConfiguration::bInfiniteMats, 0, 1) != 0;
+    FConfiguration::bInfiniteAmmo = Get("InfiniteAmmo", FConfiguration::bInfiniteAmmo, 0, 1) != 0;
+    FConfiguration::bKeepInventory = Get("KeepInventory", FConfiguration::bKeepInventory, 0, 1) != 0;
+    FConfiguration::SiphonAmount = Get("Siphon", FConfiguration::SiphonAmount, 0, 200);
+    FConfiguration::MaxTickRate = Get("TickRate", FConfiguration::MaxTickRate, 30, 120);
+    FConfiguration::bSniperNoSpread = Get("SniperNoSpread", FConfiguration::bSniperNoSpread, 0, 1) != 0;
+    FConfiguration::bGunsLessAccurate = Get("GunsLessAccurate", FConfiguration::bGunsLessAccurate, 0, 1) != 0;
+    LootControl::Replace(Loot);
+
+    return "Imported";
+}
 
 void GUI::Init()
 {
@@ -234,6 +406,23 @@ void GUI::Init()
                 hasEvent = 2;
             }
         }
+        // Export and Import sit in the top right, above the tabs.
+        {
+            static const char* SettingsMessage = "";
+            const auto& Style = ImGui::GetStyle();
+            const float Width = ImGui::CalcTextSize("Export Settings").x + ImGui::CalcTextSize("Import Settings").x
+                                + Style.FramePadding.x * 4 + Style.ItemSpacing.x;
+
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(SettingsMessage);
+            ImGui::SameLine(ImGui::GetWindowWidth() - Width - Style.WindowPadding.x);
+            if (ImGui::Button("Export Settings"))
+                SettingsMessage = ExportSettings(hWnd);
+            ImGui::SameLine();
+            if (ImGui::Button("Import Settings"))
+                SettingsMessage = ImportSettings(hWnd, gsStatus <= Joinable);
+        }
+
         if (ImGui::BeginTabBar(""))
         {
             if (ImGui::BeginTabItem("Main"))
@@ -269,6 +458,18 @@ void GUI::Init()
                 ImGui::EndTabItem();
             }
 
+            if (ImGui::BeginTabItem("Bots"))
+            {
+                SelectedUI = 5;
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("Players"))
+            {
+                SelectedUI = 6;
+                ImGui::EndTabItem();
+            }
+
             if (ImGui::TabItemButton("Made by Sarah (@ustruct on Discord)"))
                 ImGui::EndTabItem();
 
@@ -282,7 +483,7 @@ void GUI::Init()
         case 0:
             if (gsStatus >= Joinable)
                 ImGui::BeginChild("ServerInfo", ImVec2(245 * main_scale, 130 * main_scale), ImGuiChildFlags_Borders );
-            ImGui::Text((std::string("Status: ") + (gsStatus == NotReady ? "Setting up the server..." : (gsStatus == Joinable ? "Joinable!" : "Match Started"))).c_str());
+            ImGui::Text((std::string("Status: ") + (gsStatus == NotReady ? (bStartRequested ? "Setting up the server..." : "Not started") : (gsStatus == Joinable ? "Joinable!" : "Match Started"))).c_str());
             if (gsStatus >= Joinable)
             {
                 ImGui::Text((std::string("Player Count: ") + std::to_string(GameMode->HasAlivePlayers() ? GameMode->AlivePlayers.Num() : 0)).c_str());
@@ -305,6 +506,38 @@ void GUI::Init()
                 ImGui::Spacing();
             }
 
+            if (!bStartRequested && ImGui::Button("Start Server"))
+                bStartRequested = true;
+
+            if (gsStatus <= Joinable)
+            {
+                ImGui::Text("Mode (pick before players join):");
+                ImGui::RadioButton("Solo", &FConfiguration::TeamSize, 1);
+                ImGui::SameLine();
+                ImGui::RadioButton("Duo", &FConfiguration::TeamSize, 2);
+                ImGui::SameLine();
+                ImGui::RadioButton("Squad", &FConfiguration::TeamSize, 4);
+
+                bool bFill = FConfiguration::bSquadFill && FConfiguration::TeamSize > 1;
+                if (ImGui::Checkbox("Squad Fill (put real players together)", &bFill))
+                {
+                    FConfiguration::bSquadFill = bFill;
+                    // Fill needs a team to fill, so ticking it in Solo switches to Duo.
+                    if (bFill && FConfiguration::TeamSize == 1)
+                        FConfiguration::TeamSize = 2;
+                }
+
+                bool bMates = FConfiguration::bBotTeammates && FConfiguration::TeamSize > 1;
+                if (ImGui::Checkbox("Bot teammates (fill my empty slots with bots)", &bMates))
+                {
+                    FConfiguration::bBotTeammates = bMates;
+                    if (bMates && FConfiguration::TeamSize == 1)
+                        FConfiguration::TeamSize = 2;
+                }
+            }
+            else
+                ImGui::Text("Mode: %s", FConfiguration::TeamSize == 4 ? "Squad" : (FConfiguration::TeamSize == 2 ? "Duo" : "Solo"));
+
             if (gsStatus <= Joinable)
                 ImGui::Checkbox("Lategame", &FConfiguration::bLateGame);
 
@@ -319,6 +552,16 @@ void GUI::Init()
                 else
                     UKismetSystemLibrary::ExecuteConsoleCommand(UWorld::GetWorld(), FString(L"startaircraft"), nullptr);
             }
+
+            if (ImGui::Button("Restart"))
+                Admin::Restart();
+            ImGui::SameLine();
+            {
+                bool bAuto = Admin::bAutoRestart;
+                if (ImGui::Checkbox("Auto restart when everyone leaves", &bAuto))
+                    Admin::bAutoRestart = bAuto;
+            }
+            ImGui::TextWrapped("%s", Admin::GetSnapshot().LastMessage.c_str());
 
             ImGui::InputText("Console Command", commandBuffer, 1024);
 
@@ -391,6 +634,115 @@ void GUI::Init()
                 Events::StartEvent();
 
             break;
+        case 6:
+        {
+            const auto Snapshot = Admin::GetSnapshot();
+            if (Snapshot.Players.empty())
+            {
+                ImGui::Text("No real players yet.");
+                break;
+            }
+
+            static int Picked = 0;
+            static bool bAll = false;
+            if (Picked >= (int)Snapshot.Players.size())
+                Picked = 0;
+
+            ImGui::Checkbox("Apply to all players", &bAll);
+            for (int i = 0; i < (int)Snapshot.Players.size(); i++)
+            {
+                const auto& P = Snapshot.Players[i];
+                const std::string Label = P.Name + " (team " + std::to_string(P.Team) + (P.bAlive ? ")" : ", dead)") + "##" + std::to_string(i);
+                if (ImGui::Selectable(Label.c_str(), Picked == i))
+                    Picked = i;
+            }
+
+            auto Each = [&](auto Action)
+            {
+                for (int i = 0; i < (int)Snapshot.Players.size(); i++)
+                    if (bAll || i == Picked)
+                        Action(Snapshot.Players[i].Controller);
+            };
+
+            static int Health = 100, Shield = 100, Count = 1;
+            static char Item[256] = "WID_Sniper_AMR_Athena_SR_Ore_T03";
+            static char NewName[64] = "";
+
+            ImGui::SliderInt("Health", &Health, 1, 100);
+            ImGui::SliderInt("Shield", &Shield, 0, 100);
+            if (ImGui::Button("Set health and shield"))
+                Each([&](void* C) { Admin::SetVitals(C, (float)Health, (float)Shield); });
+            if (ImGui::Button("God on"))
+                Each([](void* C) { Admin::God(C, true); });
+            ImGui::SameLine();
+            if (ImGui::Button("God off"))
+                Each([](void* C) { Admin::God(C, false); });
+
+            ImGui::InputText("Item ID", Item, sizeof(Item));
+            ImGui::InputInt("Amount", &Count);
+            if (Count < 1)
+                Count = 1;
+            if (ImGui::Button("Give item"))
+                Each([&](void* C) { Admin::Give(C, Item, Count); });
+            ImGui::SameLine();
+            if (ImGui::Button("Max materials"))
+                Each([](void* C)
+                {
+                    for (auto Name : { "WoodItemData", "StoneItemData", "MetalItemData" })
+                        Admin::Give(C, Name, 999);
+                });
+            ImGui::SameLine();
+            if (ImGui::Button("Max ammo"))
+                Each([](void* C)
+                {
+                    for (auto Name : { "AthenaAmmoDataBulletsLight", "AthenaAmmoDataBulletsMedium", "AthenaAmmoDataBulletsHeavy",
+                                       "AthenaAmmoDataShells", "AmmoDataRockets" })
+                        Admin::Give(C, Name, 999);
+                });
+
+            if (ImGui::Button("Launch into sky"))
+                Each([](void* C) { Admin::Launch(C); });
+            ImGui::SameLine();
+            if (ImGui::Button("Bring others here"))
+                for (const auto& P : Snapshot.Players)
+                    if (P.Controller != Snapshot.Players[Picked].Controller)
+                        Admin::TeleportTo(P.Controller, Snapshot.Players[Picked].Controller);
+            if (ImGui::Button("Chest"))
+                Each([](void* C) { Admin::SpawnChest(C); });
+            ImGui::SameLine();
+            if (ImGui::Button("Supply drop"))
+                Each([](void* C) { Admin::SpawnSupplyDrop(C, 3000.f); });
+
+            ImGui::InputText("New name", NewName, sizeof(NewName));
+            if (ImGui::Button("Rename selected") && NewName[0])
+                Admin::Rename(Snapshot.Players[Picked].Controller, NewName);
+
+            ImGui::TextWrapped("%s", Snapshot.LastMessage.c_str());
+            break;
+        }
+        case 5:
+        {
+            static const char* Names[6] = { "Stupid", "Bad", "Normal", "Ok", "Pro", "Extreme" };
+            static const char* About[6] = {
+                "Very slow to react, barely aims, jogs, never builds.",
+                "Slow and inaccurate, jogs, never builds.",
+                "Sprints, rarely builds, one ramp at most, no skybases.",
+                "Sharper aim, builds sometimes, up to two ramps.",
+                "Fast and accurate, builds often, up to four ramps and skybases.",
+                "Near-instant reactions, almost never misses, builds nearly every fight."
+            };
+
+            if (ImGui::SliderInt("Skill", &FConfiguration::BotDifficulty, 0, 5, Names[FConfiguration::BotDifficulty], ImGuiSliderFlags_NoInput))
+                FConfiguration::ApplyBotDifficulty();
+
+            ImGui::TextWrapped("%s", About[FConfiguration::BotDifficulty]);
+
+            ImGui::Separator();
+            ImGui::SliderInt("Bots", &FConfiguration::BotCount, 1, 99, "%d", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderInt("Bots per wave", &FConfiguration::AutoFillBatchSize, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderInt("Seconds per wave", &FConfiguration::AutoFillIntervalSeconds, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp);
+            break;
+        }
         case 3:
             ImGui::Checkbox("Infinite Materials", &FConfiguration::bInfiniteMats);
             ImGui::Checkbox("Infinite Ammo", &FConfiguration::bInfiniteAmmo);
@@ -421,6 +773,11 @@ void GUI::Init()
 
                 Pickups.Free();
             }
+            ImGui::Checkbox("100% sniper accuracy", &FConfiguration::bSniperNoSpread);
+            ImGui::Checkbox("1.6 gun accuracy", &FConfiguration::bGunsLessAccurate);
+            if (ImGui::SliderFloat("Time of day", &FConfiguration::TimeOfDay, 0.f, 100.f, "%.1f", ImGuiSliderFlags_AlwaysClamp))
+                FConfiguration::bTimeOfDayChanged = true;
+            DrawLootPool();
             break;
         case 4:
             static auto PlaylistClass = UFortPlaylistAthena::StaticClass();

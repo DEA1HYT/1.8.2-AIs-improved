@@ -132,7 +132,7 @@ void Main()
     SDK::Init();
 
     {
-        const double expected = 1.82;
+        const double expected = 1.72;
         const double got = VersionInfo.FortniteVersion;
         if (got < 0.01 || (got < expected - 0.005) || (got > expected + 0.005))
             ExitProcess(0);
@@ -148,6 +148,10 @@ void Main()
         }
 
         CreateThread(0, 0, (LPTHREAD_START_ROUTINE)GUI::Init, 0, 0, 0);
+
+        // Hold the server setup until Start Server is pressed in the panel.
+        while (!GUI::bStartRequested)
+            Sleep(100);
     }
 
     if (wcscmp(FConfiguration::Playlist, L"/DurianPlaylist/Playlist/Playlist_Durian.Playlist_Durian") == 0)

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -83,7 +83,7 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;_DEBUG;FOUR_E_ZERO_H_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;_DEBUG;FOUR_E_ZERO_H_EXPORTS;_WINDOWS;_USRDLL;_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -103,7 +103,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;NDEBUG;FOUR_E_ZERO_H_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;NDEBUG;FOUR_E_ZERO_H_EXPORTS;_WINDOWS;_USRDLL;_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -121,7 +121,7 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;FOUR_E_ZERO_H_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;FOUR_E_ZERO_H_EXPORTS;_WINDOWS;_USRDLL;_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -144,7 +144,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;FOUR_E_ZERO_H_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;FOUR_E_ZERO_H_EXPORTS;_WINDOWS;_USRDLL;_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -179,12 +179,15 @@
     <ClInclude Include="Four_E_Zero_H\Public\Events.h" />
     <ClInclude Include="Four_E_Zero_H\Public\Finders.h" />
     <ClInclude Include="Four_E_Zero_H\Public\GUI.h" />
+    <ClInclude Include="Four_E_Zero_H\Public\Admin.h" />
     <ClInclude Include="Four_E_Zero_H\Public\hde64.hpp" />
     <ClInclude Include="Four_E_Zero_H\Public\Hooking.hpp" />
     <ClInclude Include="Four_E_Zero_H\Public\LateGame.h" />
+    <ClInclude Include="Four_E_Zero_H\Public\Matchmaking.h" />
     <ClInclude Include="Four_E_Zero_H\Public\BotAI.h" />
     <ClInclude Include="Four_E_Zero_H\Public\NPCs.h" />
     <ClInclude Include="Four_E_Zero_H\Public\PlaceDump.h" />
+    <ClInclude Include="Four_E_Zero_H\Private\BotTraining.h" />
     <ClInclude Include="Four_E_Zero_H\Public\ServerConsole.h" />
     <ClInclude Include="Four_E_Zero_H\Public\Misc.h" />
     <ClInclude Include="Four_E_Zero_H\Public\table64.hpp" />
@@ -237,14 +240,17 @@
     <ClCompile Include="Four_E_Zero_H\Private\Events.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\Finders.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\GUI.cpp" />
+    <ClCompile Include="Four_E_Zero_H\Private\Admin.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\hde64.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\Hooking.cpp" />
-    <ClCompile Include="Four_E_Zero_H\Private\LateGame.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\BotAI.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\NPCs.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\PlaceDump.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\ServerConsole.cpp" />
     <ClCompile Include="Four_E_Zero_H\Private\Misc.cpp" />
+    <ClCompile Include="Four_E_Zero_H\Private\Matchmaking.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="FortniteGame\Private\BattleRoyaleGamePhaseLogic.cpp" />
     <ClCompile Include="FortniteGame\Private\BuildingFoundation.cpp" />
     <ClCompile Include="FortniteGame\Private\BuildingSMActor.cpp" />

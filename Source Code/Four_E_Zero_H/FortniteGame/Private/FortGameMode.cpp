@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "../Public/LootControl.h"
 #include "../Public/FortGameMode.h"
 #include "../../Engine/Public/AbilitySystemComponent.h"
 #include "../../Engine/Public/CurveTable.h"
@@ -8,6 +9,7 @@
 #include "../../Four_E_Zero_H/Public/Events.h"
 #include "../../Four_E_Zero_H/Public/Finders.h"
 #include "../../Four_E_Zero_H/Public/GUI.h"
+#include "../../Four_E_Zero_H/Public/Matchmaking.h"
 #include "../../Four_E_Zero_H/Public/LateGame.h"
 #include "../../Four_E_Zero_H/Public/Misc.h"
 #include "../../Four_E_Zero_H/Public/BotAI.h"
@@ -24,6 +26,7 @@
 #include "../Public/FortSafeZoneIndicator.h"
 #include "../Public/LevelStreamingDynamic.h"
 #include "../Public/FortAthenaSpawningPolicyManager.h"
+#include <map>
 #include <random>
 #include <vector>
 
@@ -339,7 +342,19 @@ void AFortGameMode::ReadyToStartMatch_(UObject* Context, FFrame& Stack, bool* Re
             SetWorld(NetDriver, World);
             FString Err;
             if (InitListen(NetDriver, World, URL, false, Err))
+            {
                 SetWorld(NetDriver, World);
+                Matchmaking::Host(FConfiguration::Port, !FConfiguration::bJoinInProgress);
+
+                static bool bGameSocketHooked = false;
+                if (!bGameSocketHooked)
+                {
+                    bGameSocketHooked = true;
+
+                    if (auto RecvFrom = GetProcAddress(GetModuleHandleW(L"ws2_32.dll"), "recvfrom"))
+                        Hooking::InternalHook((uintptr_t)RecvFrom, Matchmaking::GameSocketDetour(), Matchmaking::GameSocketOriginal());
+                }
+            }
             else
                 printf("Failed to listen!");
 
@@ -900,6 +915,37 @@ void AFortGameMode::ReadyToStartMatch_(UObject* Context, FFrame& Stack, bool* Re
 auto SpawnDefaultPawnForIdx = 0;
 uint64_t ApplyCharacterCustomization;
 
+// Every human player is Jonesy (CID_005). Fills in his hero and his six part slots.
+static bool FindJonesy(UFortHeroType*& Hero, const UObject* (&Parts)[6])
+{
+    auto Outfit = (UAthenaCharacterItemDefinition*)FindObject<UAthenaCharacterItemDefinition>(
+        L"/Game/Athena/Items/Cosmetics/Characters/CID_005_Athena_Commando_M_Default.CID_005_Athena_Commando_M_Default");
+    if (!Outfit || !Outfit->HeroDefinition)
+        return false;
+
+    Hero = Outfit->HeroDefinition;
+    if (!Hero->HasSpecializations())
+        return false;
+
+    const int32 Stride = (VersionInfo.EngineVersion <= 4.16) ? 0x20 : (int32)FSoftObjectPtr::Size();
+
+    for (int s = 0; s < Hero->Specializations.Num(); s++)
+    {
+        auto Spec = (UFortHeroSpecialization*)Hero->Specializations.Get(s, Stride).InternalGet(UFortHeroSpecialization::StaticClass());
+        if (!Spec)
+            continue;
+
+        for (int j = 0; j < Spec->CharacterParts.Num(); j++)
+        {
+            auto Part = (UCustomCharacterPart*)Spec->CharacterParts.Get(j, Stride).InternalGet(UCustomCharacterPart::StaticClass());
+            if (Part && Part->CharacterPartType < 6)
+                Parts[Part->CharacterPartType] = (const UObject*)Part;
+        }
+    }
+
+    return Parts[0] && Parts[1];   // head and body
+}
+
 void AFortGameMode::SpawnDefaultPawnFor(UObject* Context, FFrame& Stack, AActor** Ret)
 {
     AFortPlayerControllerAthena* NewPlayer;
@@ -936,8 +982,22 @@ void AFortGameMode::SpawnDefaultPawnFor(UObject* Context, FFrame& Stack, AActor*
             static auto CharacterPartsOffset = NewPlayer->PlayerState->GetOffset("CharacterParts");
             auto& CharacterParts = GetFromOffset<const UObject* [0x6]>(NewPlayer->PlayerState, CharacterPartsOffset);
 
-            if (HeroCharParts.Num() > 0)
+            UFortHeroType* JonesyHero = nullptr;
+            const UObject* JonesyParts[6] = {};
+
+            if (FindJonesy(JonesyHero, JonesyParts))
             {
+                // The hero is replaced too, so a later customization pass does not bring the old outfit back.
+                NewPlayer->StrongMyHero = (UObject*)JonesyHero;
+                if (NewPlayer->PlayerState->HasHeroType())
+                    NewPlayer->PlayerState->HeroType = (const UObject*)JonesyHero;
+
+                for (int i = 0; i < 6; i++)
+                    CharacterParts[i] = JonesyParts[i];
+            }
+            else if (HeroCharParts.Num() > 0)
+            {
+                printf("[SKIN] Jonesy could not be loaded; keeping the player's own hero.\n");
                 for (auto& Part : HeroCharParts)
                 {
                     static auto PartTypeOffset = Part->GetOffset("CharacterPartType");
@@ -1173,6 +1233,10 @@ void StormDumpMapCurves(AFortGameStateAthena* GameState)
     }
 }
 
+// When the bus set off and whether everyone is out, for the backup storm below.
+static float GStormBusAt = -1.f;
+static bool GStormBusOver = false;
+
 namespace StormPacing
 {
     struct FPhaseTiming
@@ -1335,6 +1399,15 @@ static void HandleSafeZonePhaseChanged_Impl(AFortGameMode* GameMode, int NewSafe
         if (GameMode->HasbSafeZoneActive())
             GameMode->bSafeZoneActive = false;
 
+        GStormStep = "idle";
+        return;
+    }
+
+    if (FConfiguration::bUseGameStorm && !FConfiguration::bLateGame)
+    {
+        GStormStep = "handing straight to the game's own handler";
+        CallSafeZoneOriginal(GameMode, NewSafeZonePhase_Inp);
+        StormDumpIndicator("game's own storm", GameMode, (float)UGameplayStatics::GetTimeSeconds(GameMode->GameState));
         GStormStep = "idle";
         return;
     }
@@ -1719,11 +1792,40 @@ uint8_t AFortGameMode::PickTeam(AFortGameMode* GameMode, uint8_t PreferredTeam, 
     }
     else
     {
-        if (++PlayersOnCurTeam >= (Playlist ? Playlist->MaxSquadSize : 1))
+        // 1.8.2 has no playlist to read a squad size from, so use the server window's choice.
+        // Real players are tracked separately because bot team allocation also moves CurrentTeam.
+        static uint8_t HumanTeam = 0;
+        static int HumansOnTeam = 0;
+
+        static std::map<void*, uint8_t> Picked;
+
+        // bots never take a real player's place on a team
+        auto State = Controller ? (AFortPlayerStateAthena*)Controller->PlayerState : nullptr;
+        if (State && State->HasbIsABot() && State->bIsABot)
+            return CurrentTeam++;
+
+        // the host changed Solo / Duo / Squad: start a fresh team for whoever joins next
+        static int LastTeamSize = 0;
+        static bool bLastFill = true;
+        if (LastTeamSize != FConfiguration::TeamSize || bLastFill != FConfiguration::bSquadFill)
         {
-            CurrentTeam++;
-            PlayersOnCurTeam = 0;
+            LastTeamSize = FConfiguration::TeamSize;
+            bLastFill = FConfiguration::bSquadFill;
+            HumanTeam = 0;
         }
+
+        auto Existing = Picked.find((void*)Controller);
+        if (Existing != Picked.end())
+            return Existing->second;
+
+        if (!FConfiguration::bSquadFill || HumanTeam == 0 || HumansOnTeam >= FConfiguration::TeamSize)
+        {
+            HumanTeam = CurrentTeam++;
+            HumansOnTeam = 0;
+        }
+
+        HumansOnTeam++;
+        ret = Picked[(void*)Controller] = HumanTeam;
     }
 
     return ret;
@@ -1747,6 +1849,12 @@ bool AFortGameMode::StartAircraftPhase(AFortGameMode* GameMode, char a2)
     }
 
     auto Ret = StartAircraftPhaseOG(GameMode, a2);
+
+    // Stops new searches from joining a running match, unless join in progress is on.
+    Matchmaking::MatchStarted();
+
+    GStormBusAt = (float)UGameplayStatics::GetTimeSeconds(UWorld::GetWorld());
+    GStormBusOver = false;
 
     auto GameState = (AFortGameStateAthena*)GameMode->GameState;
 
@@ -1853,6 +1961,7 @@ bool AFortGameMode::StartAircraftPhase(AFortGameMode* GameMode, char a2)
 
 void AFortGameMode::OnAircraftExitedDropZone_(UObject* Context, FFrame& Stack)
 {
+    GStormBusOver = true;
     AFortAthenaAircraft* Aircraft;
     Stack.StepCompiledIn(&Aircraft);
     Stack.IncrementCode();
@@ -2210,6 +2319,264 @@ void UpdateSafeZonesPhase(AFortGameMode* GameMode)
     return UpdateSafeZonesPhaseOG(GameMode);
 }
 
+// Builds older than 3.0 (1.7.2 included) can reach the end of the bus ride without the game ever making a storm.
+// This waits for the game's own one first, and only if none turns up does it make and run one itself.
+namespace StormBackup
+{
+    static float Radii[] = { 120000.f, 95000.f, 70000.f, 50000.f, 32800.f, 20000.f, 10000.f, 5000.f, 2500.f, 1200.f };
+    static const int Count = (int)(sizeof(Radii) / sizeof(Radii[0]));
+
+    static UWorld* World = nullptr;
+    static AFortSafeZoneIndicator* Storm = nullptr;
+    static FVector Centres[Count];
+    static int Phase = 0;
+    static float Start = 0.f, Finish = 0.f, NextCheck = 0.f;
+    static std::map<void*, float> LastTotal;
+
+    static float Random(float Max) { return Max * (rand() / (float)RAND_MAX); }
+
+    static void PickCentres()
+    {
+        FVector Centre{};
+        Centre.X = Random(60000.f) - 30000.f;
+        Centre.Y = Random(60000.f) - 30000.f;
+        Centre.Z = 0.f;
+
+        // Each circle sits wholly inside the one before it.
+        Centres[0] = Centre;
+        for (int i = 1; i < Count; i++)
+        {
+            const float Room = (Radii[i - 1] - Radii[i]) * 0.7f;
+            const float Angle = Random(6.2831853f);
+            const float Distance = Random(Room);
+            Centre.X += cosf(Angle) * Distance;
+            Centre.Y += sinf(Angle) * Distance;
+            Centres[i] = Centre;
+        }
+    }
+
+    static void Publish(AFortGameStateAthena* GameState, float Now)
+    {
+        const float Scale = FConfiguration::StormPhaseTimeScale > 0.f ? FConfiguration::StormPhaseTimeScale : 1.f;
+        const auto& Timing = StormPacing::For(Phase);
+        const float Wait = (Phase == 0 ? 60.f : Timing.Wait) * Scale;
+
+        Start = Now + Wait;
+        Finish = Start + Timing.Shrink * Scale;
+
+        const int Before = Phase > 0 ? Phase - 1 : 0;
+        float BeforeRadius = Phase > 0 ? Radii[Before] : 200000.f;
+        const int After = Phase + 1 < Count ? Phase + 1 : Phase;
+
+        if (Storm->HasPreviousCenter()) Storm->PreviousCenter = Centres[Before];
+        if (Storm->HasPreviousRadius()) Storm->PreviousRadius = BeforeRadius;
+        if (Storm->HasLastCenter()) Storm->LastCenter = Centres[Before];
+        if (Storm->HasLastRadius()) Storm->LastRadius = BeforeRadius;
+        if (Storm->HasNextCenter()) Storm->NextCenter = Centres[Phase];
+        if (Storm->HasNextRadius()) Storm->NextRadius = Radii[Phase];
+        if (Storm->HasNextNextCenter()) Storm->NextNextCenter = Centres[After];
+        if (Storm->HasNextNextRadius()) Storm->NextNextRadius = Radii[After];
+        if (Storm->HasSafeZoneStartShrinkTime()) Storm->SafeZoneStartShrinkTime = Start;
+        if (Storm->HasSafeZoneFinishShrinkTime()) Storm->SafeZoneFinishShrinkTime = Finish;
+
+        if (Phase == 0 && GameState->HasSafeZonesStartTime())
+            GameState->SafeZonesStartTime = Start;
+
+        printf("[StormBackup] Phase %d: holds %.0fs, closes over %.0fs.\n", Phase, Start - Now, Finish - Start);
+        fflush(stdout);
+    }
+
+    static bool Create(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
+    {
+        const UClass* Class = GameMode->HasSafeZoneIndicatorClass() ? (const UClass*)GameMode->SafeZoneIndicatorClass.Get() : nullptr;
+
+        if (!Class)
+            Class = FindObject<UClass>(L"/Game/Athena/SafeZone/SafeZoneIndicator.SafeZoneIndicator_C");
+
+        Storm = Class ? UWorld::SpawnActor<AFortSafeZoneIndicator>(Class, FVector{}) : nullptr;
+
+        if (!Storm)
+        {
+            printf("[StormBackup] Could not make a storm: %s.\n", Class ? "spawning it failed" : "no storm class was found");
+            fflush(stdout);
+            return false;
+        }
+
+        GameMode->SafeZoneIndicator = Storm;
+
+        if (GameState->HasSafeZoneIndicator())
+        {
+            GameState->SafeZoneIndicator = Storm;
+            GameState->OnRep_SafeZoneIndicator();
+        }
+
+        return true;
+    }
+
+    // Once a second: anyone outside the circle who the game has not hurt since the last look is hurt here.
+    static void Hurt(AFortGameMode* GameMode, float Now)
+    {
+        float Alpha = Finish > Start ? (Now - Start) / (Finish - Start) : 1.f;
+        Alpha = Alpha < 0.f ? 0.f : (Alpha > 1.f ? 1.f : Alpha);
+
+        const int Before = Phase > 0 ? Phase - 1 : 0;
+        const float FromRadius = Phase > 0 ? Radii[Before] : 200000.f;
+        const float Radius = FromRadius + (Radii[Phase] - FromRadius) * Alpha;
+        const float X = (float)(Centres[Before].X + (Centres[Phase].X - Centres[Before].X) * Alpha);
+        const float Y = (float)(Centres[Before].Y + (Centres[Phase].Y - Centres[Before].Y) * Alpha);
+        const float Damage = StormPacing::For(Phase).Damage * FConfiguration::StormDamageScale;
+
+        for (auto& Player : GameMode->AlivePlayers)
+        {
+            auto Controller = (AFortPlayerControllerAthena*)Player;
+            auto Pawn = Controller ? (AFortPlayerPawnAthena*)Controller->Pawn : nullptr;
+
+            if (!Pawn || Controller->IsInAircraft())
+                continue;
+
+            const FVector At = Pawn->K2_GetActorLocation();
+            const float DX = (float)At.X - X, DY = (float)At.Y - Y;
+
+            if (DX * DX + DY * DY <= Radius * Radius)
+            {
+                LastTotal.erase(Pawn);
+                continue;
+            }
+
+            float Health = Pawn->GetHealth();
+            float Shield = Pawn->GetShield();
+            auto Last = LastTotal.find(Pawn);
+            const bool bGameDidIt = Last != LastTotal.end() && Health + Shield < Last->second - 0.5f;
+
+            if (!bGameDidIt && Damage > 0.f)
+            {
+                const float OffShield = Shield < Damage ? Shield : Damage;
+
+                if (OffShield > 0.f)
+                {
+                    Shield -= OffShield;
+                    Pawn->SetShield(Shield);
+                }
+
+                Health -= Damage - OffShield;
+
+                if (Health > 0.f)
+                    Pawn->SetHealth(Health);
+                else if (auto ForceKill = Pawn->GetFunction("ForceKill"))
+                {
+                    // No reason, killer or weapon: the game counts it as the storm's.
+                    alignas(16) uint8 Params[0x100]{};
+                    Pawn->ProcessEvent(ForceKill, Params);
+                    LastTotal.erase(Pawn);
+                    break;   // the list of the living has just changed
+                }
+            }
+
+            LastTotal[Pawn] = Health + Shield;
+        }
+    }
+
+    static void Tick()
+    {
+        if (VersionInfo.FortniteVersion >= 3.0 || FConfiguration::bDisableStorm || FConfiguration::bLateGame)
+            return;
+
+        auto Current = UWorld::GetWorld();
+        if (!Current || !Current->GameState || !Current->AuthorityGameMode)
+            return;
+
+        if (Current != World)
+        {
+            if (World)
+                GStormBusAt = -1.f;   // that bus belonged to the last match
+            World = Current;
+            Storm = nullptr;
+            NextCheck = 0.f;
+            LastTotal.clear();
+        }
+
+        if (GStormBusAt < 0.f)
+            return;
+
+        const float Now = (float)UGameplayStatics::GetTimeSeconds(Current);
+
+        // A time from an earlier match is ahead of this world's clock.
+        if (GStormBusAt > Now)
+        {
+            GStormBusAt = -1.f;
+            return;
+        }
+
+        if (Now < NextCheck)
+            return;
+        NextCheck = Now + 1.f;
+
+        auto GameMode = (AFortGameMode*)Current->AuthorityGameMode;
+        auto GameState = (AFortGameStateAthena*)Current->GameState;
+
+        if (!Storm)
+        {
+            if (!GStormBusOver && Now - GStormBusAt < 90.f)
+                return;
+
+            auto Own = GameMode->HasSafeZoneIndicator() ? GameMode->SafeZoneIndicator : nullptr;
+
+            if (Own && Own->HasNextRadius() && (float)Own->NextRadius > 0.f)
+                return;   // the game made a working one
+
+            if (!Create(GameMode, GameState))
+            {
+                NextCheck = Now + 30.f;
+                return;
+            }
+
+            printf("[StormBackup] The game made no storm, so the server is running one.\n");
+            Phase = 0;
+            PickCentres();
+            Publish(GameState, Now);
+            return;
+        }
+
+        if (UFortGameStateComponent_BattleRoyaleGamePhaseLogic::bPausedZone)
+        {
+            Start += 1.f;
+            Finish += 1.f;
+            if (Storm->HasSafeZoneStartShrinkTime()) Storm->SafeZoneStartShrinkTime = Start;
+            if (Storm->HasSafeZoneFinishShrinkTime()) Storm->SafeZoneFinishShrinkTime = Finish;
+            return;
+        }
+
+        if (Now >= Finish && Phase + 1 < Count)
+        {
+            Phase++;
+            Publish(GameState, Now);
+        }
+
+        Hurt(GameMode, Now);
+    }
+}
+
+void StormBackupTick()
+{
+    if (FConfiguration::bUseGameStorm)
+        return;
+
+    __try
+    {
+        StormBackup::Tick();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        static bool bSaid = false;
+        if (!bSaid)
+        {
+            bSaid = true;
+            printf("[StormBackup] Faulted. The match carries on.\n");
+            fflush(stdout);
+        }
+    }
+}
+
 void GetPhaseInfo(UObject* Context, FFrame& Stack, bool* Ret)
 {
     auto& OutSafeZonePhase = Stack.StepCompiledInRef<FFortSafeZonePhaseInfo>();
@@ -2455,6 +2822,8 @@ void AFortGameMode::FinishWorldInitialization(AFortGameMode* _this, AActor* Worl
         *(bool*)(__int64(&_this->OnPlaylistLootTablesAppliedDelegate) + 0x10) = true;
         _this->OnPlaylistLootTablesAppliedDelegate.Process();
     }
+
+    LootControl::BuildCatalog();
 
     UFortLootPackage::SpawnFloorLootForContainer(FindObject<UClass>(L"/Game/Athena/Environments/Blueprints/Tiered_Athena_FloorLoot_Warmup.Tiered_Athena_FloorLoot_Warmup_C"));
     UFortLootPackage::SpawnFloorLootForContainer(FindObject<UClass>(L"/Game/Athena/Environments/Blueprints/Tiered_Athena_FloorLoot_01.Tiered_Athena_FloorLoot_01_C"));

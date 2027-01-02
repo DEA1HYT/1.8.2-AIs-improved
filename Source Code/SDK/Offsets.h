@@ -216,6 +216,16 @@ namespace SDK
             Offsets::GObjectsUnchunked = Addr.RelativeOffset(3).Get();
         }
 
+        // 1.7.2 (CL 3700114) - Dumper-7 fallbacks if patterns miss
+        if (VersionInfo.FortniteVersion == 1.72)
+        {
+            const uintptr_t Base = (uintptr_t)GetModuleHandleW(nullptr);
+            if (!Offsets::AppendString)
+                Offsets::AppendString = Base + 0x012E86A0;
+            if (!Offsets::GObjectsUnchunked && VersionInfo.EngineVersion < 4.21)
+                Offsets::GObjectsUnchunked = Base + 0x06661390;
+        }
+
         // 1.8.2 Cert (CL 3741772) — Dumper-7 hard fallbacks if patterns miss
         if (VersionInfo.FortniteVersion == 1.82 || VersionInfo.FortniteVersion == 1.8)
         {

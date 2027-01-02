@@ -6,6 +6,7 @@
 #include "../Public/FortPlayerPawnAthena.h"
 #include "../Public/FortWeapon.h"
 #include <ShlObj.h>
+#include <unordered_set>
 
 uint32_t OnItemInstanceAddedVft;
 
@@ -617,6 +618,15 @@ void SetPhantomReserveAmmo(UFortWorldItem* Item, unsigned int PhantomReserveAmmo
     Item->ItemEntry.bIsDirty = true;
 }
 
+// Looks among loaded objects by short name, then loads by full path if one is given.
+static const UFortItemDefinition* FindItemByName(const char* Name, const wchar_t* Path)
+{
+    auto Found = TUObjectArray::FindObject<UFortItemDefinition>(Name);
+    if (!Found && Path)
+        Found = FindObject<UFortItemDefinition>(Path);
+    return Found;
+}
+
 void SpawnPickup_(UObject* Object, FFrame& Stack, AFortPickupAthena** Ret)
 {
     UFortItemDefinition* ItemDefinition;
@@ -631,8 +641,57 @@ void SpawnPickup_(UObject* Object, FFrame& Stack, AFortPickupAthena** Ret)
     Stack.StepCompiledIn(&Direction);
     Stack.IncrementCode();
 
-    *Ret = AFortInventory::SpawnPickup(Position, ItemDefinition, NumberToSpawn, ItemDefinition->IsA<UFortWeaponItemDefinition>() ? AFortInventory::GetStats((UFortWeaponItemDefinition*)ItemDefinition)->ClipSize : 0,
-                                       EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+    const int LoadedAmmo = ItemDefinition && ItemDefinition->IsA<UFortWeaponItemDefinition>()
+        ? AFortInventory::GetStats((UFortWeaponItemDefinition*)ItemDefinition)->ClipSize : 0;
+
+    // No Scoped AR or Tactical SMG from supply drops.
+    const bool bRemoved = ItemDefinition && (strstr(ItemDefinition->Name.ToString().c_str(), "WID_Assault_Surgical_Athena") != nullptr ||
+        strstr(ItemDefinition->Name.ToString().c_str(), "WID_Pistol_Scavenger_Athena") != nullptr);
+
+    *Ret = bRemoved ? nullptr : AFortInventory::SpawnPickup(Position, ItemDefinition, NumberToSpawn, LoadedAmmo,
+        EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+
+    // Roll the bonus items only once per supply drop, however many items it holds.
+    static std::unordered_set<UObject*> ProcessedSupplyDrops;
+    if (!Object || !ProcessedSupplyDrops.insert(Object).second)
+        return;
+
+    if ((rand() % 100) < 10)   // Zapotron: 10%
+    {
+        auto Zapotron = FindItemByName("WID_Sniper_AMR_Athena_SR_Ore_T03",
+            L"/Game/Athena/Items/Weapons/WID_Sniper_AMR_Athena_SR_Ore_T03.WID_Sniper_AMR_Athena_SR_Ore_T03");
+        auto EnergyCells = FindItemByName("AthenaAmmoDataEnergyCell",
+            L"/Game/Athena/Items/Ammo/AthenaAmmoDataEnergyCell.AthenaAmmoDataEnergyCell");
+
+        if (Zapotron && EnergyCells)
+        {
+            const int ZapotronClip = Zapotron->IsA<UFortWeaponItemDefinition>()
+                ? AFortInventory::GetStats((UFortWeaponItemDefinition*)Zapotron)->ClipSize : 0;
+
+            AFortInventory::SpawnPickup(Position, Zapotron, 1, ZapotronClip,
+                EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+            AFortInventory::SpawnPickup(Position + FVector(35.f, 0.f, 0.f), EnergyCells, 18, 0,
+                EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+            printf("[SUPPLY DROP] Zapotron spawned with 18 Energy Cells.\n");
+        }
+        else
+            printf("[SUPPLY DROP] Zapotron skipped: weapon %s, Energy Cells %s.\n",
+                Zapotron ? "found" : "missing", EnergyCells ? "found" : "missing");
+    }
+
+    if ((rand() % 100) < 3)    // Vindertech pickaxe: 3%
+    {
+        auto Pickaxe = FindItemByName("WID_Harvest_Pickaxe_SR_T06", nullptr);
+
+        if (Pickaxe)
+        {
+            AFortInventory::SpawnPickup(Position + FVector(-35.f, 0.f, 0.f), Pickaxe, 1, 0,
+                EFortPickupSourceTypeFlag::GetOther(), EFortPickupSpawnSource::GetSupplyDrop());
+            printf("[SUPPLY DROP] Vindertech pickaxe spawned.\n");
+        }
+        else
+            printf("[SUPPLY DROP] Vindertech pickaxe skipped: WID_Harvest_Pickaxe_SR_T06 is not loaded.\n");
+    }
 }
 
 void RemoveInventoryStateValue()

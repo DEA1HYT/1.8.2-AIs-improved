@@ -7,12 +7,18 @@
 #include "../Public/FortKismetLibrary.h"
 #include "../Public/FortPlayerControllerAthena.h"
 #include "../Public/FortWeapon.h"
+#include "../Public/Nocturno.h"
 
 void ABuildingSMActor::OnDamageServer(ABuildingSMActor* Actor, float Damage, FGameplayTagContainer DamageTags, FVector Momentum, __int64 HitInfo, AActor* InstigatedBy, AActor* DamageCauser, __int64 EffectContext)
 {
     auto GameState = ((AFortGameStateAthena*)UWorld::GetWorld()->GameState);
     auto GameMode = ((AFortGameMode*)UWorld::GetWorld()->AuthorityGameMode);
     auto Controller = (AFortPlayerControllerAthena*)InstigatedBy;
+
+    // The Nocturno hurts structures, player built ones too, as much as it hurts players.
+    if (DamageCauser && DamageCauser->IsA<AFortWeapon>() && ((AFortWeapon*)DamageCauser)->WeaponData &&
+        strstr(((AFortWeapon*)DamageCauser)->WeaponData->Name.ToString().c_str(), Nocturno::kName) && Damage < Nocturno::kDamage * 0.5f)
+        Damage = Nocturno::kDamage;
 
     if (!InstigatedBy || !Actor->IsA<ABuildingSMActor>() || Actor->bPlayerPlaced || Actor->GetHealth() == 1 || (Actor->HasbAllowResourceDrop() && !Actor->bAllowResourceDrop))
         return OnDamageServerOG(Actor, Damage, DamageTags, Momentum, HitInfo, InstigatedBy, DamageCauser, EffectContext);

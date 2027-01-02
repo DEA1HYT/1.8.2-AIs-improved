@@ -1,3 +1,6 @@
+// Lets std::mutex work on PCs with an older MSVCP140.dll; without this the DLL crashes.
+#define _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR
+
 #ifndef PCH_H
 #define PCH_H
 

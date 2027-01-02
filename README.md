@@ -28,6 +28,17 @@
 </details>
 
 <details open>
+  <summary>Training the AI (F3)</summary>
+  <ul>
+    <li>Pick Cranking 90's, Ramp Rush or Skybase, press Start training, build, then press F3 and Stop training.</li>
+    <li>Each run ends when you stop placing pieces for 3 seconds (6 for skybases) or fall. The newest 12 runs per style are kept.</li>
+    <li>Bots replay your runs (movement, aim, pieces and timing). Needs bot difficulty 2 or higher. Only skybaser bots (8%) build skybases.</li>
+    <li>Train on flat ground. Edits are not recorded.</li>
+    <li>Saved on the server PC in %LOCALAPPDATA%\FourEZeroH_training.txt</li>
+  </ul>
+</details>
+
+<details open>
   <summary>Credits <3</summary>
   <ul>
     <li>4e0h (Did the prompting and testing ofc)</li>

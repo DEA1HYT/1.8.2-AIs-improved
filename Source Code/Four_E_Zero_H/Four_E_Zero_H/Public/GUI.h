@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 enum EGSStatus
 {
     NotReady,
@@ -12,6 +14,7 @@ class GUI
 public:
     static inline char windowTitle[67];
     static inline EGSStatus gsStatus = NotReady;
+    static inline std::atomic<bool> bStartRequested = false;
     static void Init();
 };
 

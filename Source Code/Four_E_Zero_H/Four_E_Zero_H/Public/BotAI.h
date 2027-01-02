@@ -94,13 +94,16 @@ public:
 
 namespace BotAI
 {
-    int SpawnBots(const FVector& Origin, int Count, float ScatterRadius = 3000.f, const std::wstring& SpawnerDataAssetPath = L"");
+    int SpawnBots(const FVector& Origin, int Count, float ScatterRadius = 3000.f, const std::wstring& SpawnerDataAssetPath = L"",
+                  const FVector* ExactSpot = nullptr);   // put them here, not at a player start
 
     bool MoveSomeBotsToIsland(int MaxThisTick);
 
     void RegisterBotsAsAlive();
 
     void GameThreadTick();
+
+    std::string DisplayName(AFortPlayerStateAthena* PlayerState);
 
     void RenameUnnamedBots();
 
@@ -132,4 +135,21 @@ namespace BotAI
                                          AFortPlayerPawnAthena* KillerPawn, AActor* DamageCauser);
 
     void LogFromClient(AFortPlayerControllerAthena* Controller, const char* Text);
+
+    // Sets a pawn's shield even where the game's SetShield does nothing.
+    void GiveShield(AFortPlayerPawnAthena* Pawn, float OldShield, float NewShield);
+
+    // A real player's floor or stair, so bots can build on the same grid.
+    void NoteBuildGrid(const UObject* Piece, const FVector& Loc);
+
+    // A piece a real player placed: bots may shoot it, and learn how often the player builds.
+    void NotePlayerBuild(AActor* Actor, UClass* Class, const FVector& Loc, int Team, bool bHuman);
+
+    // Training: records what a real player builds so that bots can replay it.
+    void TrainPiece(AFortPlayerControllerAthena* Controller, AActor* Actor, UClass* Class, const FVector& Loc, double Yaw, bool bMirrored);
+
+    void TrainCommand(AFortPlayerControllerAthena* Controller, const char* Args);
+
+    // Writes a line to the server log.
+    void Note(const char* Text);
 }

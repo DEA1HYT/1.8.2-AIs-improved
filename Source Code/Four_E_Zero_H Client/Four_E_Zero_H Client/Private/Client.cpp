@@ -203,10 +203,11 @@ static bool SendCheat(const std::wstring& Command)
     if (!Controller)
         return false;
 
+    // Only a successful lookup is remembered: while joining, the first controller may not be the game's own.
     if (!bLooked)
     {
-        bLooked = true;
         Fn = Controller->GetFunction("ServerCheat");
+        bLooked = Fn != nullptr;
 
         if (Fn)
         {
@@ -276,6 +277,14 @@ static void TrainingTick(ULONGLONG)
         GameOptions::bTraining = false;
         GameOptions::TrainNote = 0;
     }
+
+    std::wstring Rating;
+    {
+        std::lock_guard<std::mutex> Lock(GameOptions::RateLock);
+        Rating.swap(GameOptions::RateText);
+    }
+    if (!Rating.empty())
+        SendCheat(Rating);
 
     const int Request = GameOptions::TrainRequest.exchange(0);
     if (!Request)
@@ -4049,13 +4058,14 @@ static FIconDownload GRarityPictures[5] = {
 };
 
 static FIconDownload GCompassPicture{ L"FourEZeroH_compass.png", MapServer::CompassHits };
+static FIconDownload GExtraPicture{ L"FourEZeroH_extra.png", MapServer::ExtraHits };
 
 static bool IconOnItsWay()
 {
     for (const auto& Picture : GRarityPictures)
         if (Picture.AskedAt)
             return true;
-    return GPlayersIcon.AskedAt || GArrowIcon.AskedAt || GCompassPicture.AskedAt;
+    return GPlayersIcon.AskedAt || GArrowIcon.AskedAt || GCompassPicture.AskedAt || GExtraPicture.AskedAt;
 }
 
 static bool IconOnItsWay();
@@ -4146,6 +4156,15 @@ static void PlayerIconTick(ULONGLONG Now)
     if (!FetchIcon(GPlayersIcon, Now) || Resource == (uint32)-1)
         return;
     UObject* Icon = GPlayersIcon.Picture;
+
+    static ULONGLONG Until = 0;
+    if (FetchIcon(GExtraPicture, Now))
+    {
+        if (Now >= Until && rand() % 150 == 0)
+            Until = Now + 12000;
+        if (Now < Until)
+            Icon = GExtraPicture.Picture;
+    }
 
     // Checked every time, as the HUD is rebuilt between matches and may put its own icon back.
     for (FObjectPtr Item : ObjectsWhere([](const UClass* C) { return ClassHas(C, L"Image"); }))

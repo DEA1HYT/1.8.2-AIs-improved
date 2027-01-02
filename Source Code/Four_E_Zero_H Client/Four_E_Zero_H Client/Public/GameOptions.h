@@ -7,6 +7,12 @@
 #include <shlobj.h>
 #include "DualSense.h"
 #include "CrashLog.h"
+#include <mutex>
+#include <vector>
+#include <dwmapi.h>
+#include <uxtheme.h>
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "uxtheme.lib")
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -31,6 +37,8 @@ namespace GameOptions
     inline std::atomic<int> TrainStyle{ 0 };         // 0 90s, 1 ramp rush, 2 skybase
     inline std::atomic<int> TrainRequest{ 0 };       // 1 start, 2 stop, 3 forget
     inline std::atomic<bool> bTraining{ false };
+    inline std::mutex RateLock;
+    inline std::wstring RateText;                    // a rating waiting to be sent
     inline std::atomic<int> TrainNote{ 0 };          // what the status line says
 
     // Buttons that can be the controller edit button when there is a hold time.
@@ -174,10 +182,10 @@ namespace GameOptions
         if (GetTickCount64() < TapUntil)
             Game.wButtons |= TapButton;
 
-        if (bPadRunning)
+        if (bPadRunning && bOnPad)
             Game.sThumbLY = 32767;   // left and right are still the player's, for steering
 
-        if (bPadSprint)
+        if (bPadSprint && bOnPad)
             Game.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
 
         if (GetTickCount64() < PadClickUntil)
@@ -278,7 +286,7 @@ namespace GameOptions
     inline bool KeyboardOrMouseTouched()
     {
         for (const int Key : std::initializer_list<int>{ 'W', 'A', 'S', 'D', 'Q', 'E', 'F', 'G', 'R', 'Z', 'X', 'C', 'V', '1', '2', '3', '4', '5',
-                         VK_SPACE, VK_LBUTTON, VK_RBUTTON })
+                         VK_SPACE, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_TAB, VK_CONTROL, 'B', 'I', 'M', 'T' })
             if (GetAsyncKeyState(Key) & 0x8000)
                 return true;
         return false;
@@ -333,6 +341,15 @@ namespace GameOptions
         if (bWantKey == bHolding)
             return;
 
+        // Releasing Shift is a keyboard event, which flips the game out of controller mode. Wait until no pad
+        // button is down, so that a press such as pick up is not swallowed by the switch.
+        if (!bWantKey && bOnPad)
+        {
+            XINPUT_STATE Held{};
+            if (ReadPad(Held) && Held.Gamepad.wButtons)
+                return;
+        }
+
         INPUT Input{};
         Input.type = INPUT_KEYBOARD;
         Input.ki.wScan = 0x2A; // Left Shift
@@ -362,8 +379,61 @@ namespace GameOptions
         }
     }
 
+    inline int Tab = 0;
+    inline std::vector<std::pair<HWND, int>> Pages;   // control, tab it belongs to
+
+    inline void ShowTab(int Which)
+    {
+        Tab = Which;
+        for (auto& P : Pages)
+            ShowWindow(P.first, P.second == Which ? SW_SHOW : SW_HIDE);
+        InvalidateRect(Menu, nullptr, TRUE);
+    }
+
     inline LRESULT CALLBACK MenuProc(HWND Window, UINT Message, WPARAM WParam, LPARAM LParam)
     {
+        static HBRUSH Back = CreateSolidBrush(RGB(15, 15, 15)), Frame = CreateSolidBrush(RGB(74, 74, 74));
+
+        if (Message == WM_ERASEBKGND)
+        {
+            RECT R;
+            GetClientRect(Window, &R);
+            FillRect((HDC)WParam, &R, Back);
+            return 1;
+        }
+        if (Message == WM_CTLCOLORSTATIC || Message == WM_CTLCOLORBTN)
+        {
+            SetTextColor((HDC)WParam, RGB(217, 242, 230));
+            SetBkColor((HDC)WParam, RGB(15, 15, 15));
+            return (LRESULT)Back;
+        }
+        if (Message == WM_CTLCOLOREDIT || Message == WM_CTLCOLORLISTBOX)
+        {
+            SetTextColor((HDC)WParam, RGB(217, 242, 230));
+            SetBkColor((HDC)WParam, RGB(74, 74, 74));
+            return (LRESULT)Frame;
+        }
+        if (Message == WM_DRAWITEM)
+        {
+            const auto* D = (const DRAWITEMSTRUCT*)LParam;
+            const int Id = (int)D->CtlID;
+            const bool bActive = (Id >= 20 && Id <= 22 && Id - 20 == Tab) || (D->itemState & ODS_SELECTED);
+            HBRUSH Fill = CreateSolidBrush(bActive ? RGB(117, 117, 117) : RGB(64, 64, 64));
+            FillRect(D->hDC, &D->rcItem, Back);
+            HGDIOBJ Old = SelectObject(D->hDC, Fill), OldPen = SelectObject(D->hDC, GetStockObject(NULL_PEN));
+            RoundRect(D->hDC, D->rcItem.left, D->rcItem.top, D->rcItem.right, D->rcItem.bottom, 9, 9);
+            SelectObject(D->hDC, Old);
+            SelectObject(D->hDC, OldPen);
+            DeleteObject(Fill);
+            wchar_t Text[64] = {};
+            GetWindowTextW(D->hwndItem, Text, 64);
+            SetBkMode(D->hDC, TRANSPARENT);
+            SetTextColor(D->hDC, RGB(217, 242, 230));
+            RECT R = D->rcItem;
+            DrawTextW(D->hDC, Text, -1, &R, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            return TRUE;
+        }
+
         if (Message == WM_CLOSE)
         {
             ShowMenu(false);
@@ -375,6 +445,25 @@ namespace GameOptions
             const int Id = LOWORD(WParam);
             auto Checked = [&] { return SendMessageW((HWND)LParam, BM_GETCHECK, 0, 0) == BST_CHECKED; };
 
+            if (Id >= 20 && Id <= 22)
+            {
+                ShowTab(Id - 20);
+                return 0;
+            }
+            if (Id == 33 || Id == 34)   // rate the spectated bot
+            {
+                static const wchar_t* What[] = { L"last", L"push", L"strafe", L"retreat", L"crouch" };
+                const int Picked = (int)SendDlgItemMessageW(Window, 31, CB_GETCURSEL, 0, 0);
+                wchar_t Why[200] = {};
+                GetDlgItemTextW(Window, 32, Why, 200);
+                {
+                    std::lock_guard<std::mutex> Lock(RateLock);
+                    RateText = std::wstring(L"rate ") + (Id == 33 ? L"good " : L"bad ") + What[Picked >= 0 && Picked < 5 ? Picked : 0] + L" " + Why;
+                }
+                SetDlgItemTextW(Window, 32, L"");
+                ShowMenu(false);
+                return 0;
+            }
             if (Id == 15)
             {
                 const int Picked = (int)SendMessageW((HWND)LParam, CB_GETCURSEL, 0, 0);
@@ -443,20 +532,28 @@ namespace GameOptions
         Class.lpfnWndProc = MenuProc;
         Class.hInstance = GetModuleHandleW(nullptr);
         Class.lpszClassName = L"FourEZeroHOptions";
-        Class.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        Class.hbrBackground = nullptr;   // painted in WM_ERASEBKGND
         Class.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
         RegisterClassW(&Class);
 
-        Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"Game Options (F3)",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 20, 300, 670, nullptr, nullptr, Class.hInstance, nullptr);
+        Menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, Class.lpszClassName, L"4e0h Game Options (F3)",
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 200, 20, 360, 520, nullptr, nullptr, Class.hInstance, nullptr);
         if (!Menu)
             return 0;
+        const BOOL bDark = TRUE;
+        DwmSetWindowAttribute(Menu, 20, &bDark, sizeof(bDark));
 
+        static HFONT Font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        int Page = 0;
         auto Add = [&](const wchar_t* Type, const wchar_t* Text, DWORD Style, int Y, int Height, int Id)
         {
-            HWND Child = CreateWindowExW(0, Type, Text, WS_CHILD | WS_VISIBLE | Style, 16, Y, 250, Height,
+            if (lstrcmpW(Type, L"BUTTON") == 0 && (Style & BS_TYPEMASK) == BS_PUSHBUTTON)
+                Style |= BS_OWNERDRAW;
+            HWND Child = CreateWindowExW(0, Type, Text, WS_CHILD | Style, 16, Y, 312, Height,
                 Menu, (HMENU)(INT_PTR)Id, Class.hInstance, nullptr);
-            SendMessageW(Child, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+            SetWindowTheme(Child, L"", L"");   // classic drawing, so the dark colours apply
+            SendMessageW(Child, WM_SETFONT, (WPARAM)Font, TRUE);
+            Pages.push_back({ Child, Page });
             return Child;
         };
 
@@ -465,35 +562,24 @@ namespace GameOptions
             SendMessageW(Add(L"BUTTON", Text, BS_AUTOCHECKBOX, Y, 24, Id), BM_SETCHECK, bOn ? BST_CHECKED : BST_UNCHECKED, 0);
         };
 
-        Box(L"Build immediately (builder pro)", 12, 1, bBuildImmediately);
-        Box(L"Controller auto run", 40, 2, bAutoRun);
-        Box(L"Sprint by default", 68, 3, bSprintByDefault);
-        Box(L"Builder Pro (controller)", 96, 5, bBuilderPro);
-        Box(L"Auto material change", 124, 9, bAutoMaterial);
-        Box(L"Turbo building (F7)", 152, 10, bTurboBuild);
-        Add(L"STATIC", L"Edit hold time", 0, 188, 18, 0);
-
-        Add(L"STATIC", L"Controller edit button (with hold time)", 0, 240, 18, 0);
-        HWND Buttons = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 260, 200, 7);
-        for (int i = 0; i < EditButtonCount; i++)
-            SendMessageW(Buttons, CB_ADDSTRING, 0, (LPARAM)EditButtonNames[i]);
-        SendMessageW(Buttons, CB_SETCURSEL, EditButton, 0);
-
-        Add(L"BUTTON", L"List all UI on screen", BS_PUSHBUTTON, 298, 28, 6);
-        Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 334, 28, 8);
-
-        Add(L"STATIC", L"Potato graphics (15 = worst, fastest)", 0, 372, 18, 0);
-        HWND Levels = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 392, 300, 13);
-        for (int i = 0; i <= 15; i++)
+        const wchar_t* Tabs[] = { L"Main", L"Misc", L"Bots" };
+        for (int i = 0; i < 3; i++)
         {
-            const std::wstring Item = i ? L"Level " + std::to_wstring(i) : std::wstring(L"Off");
-            SendMessageW(Levels, CB_ADDSTRING, 0, (LPARAM)Item.c_str());
+            HWND Button = Add(L"BUTTON", Tabs[i], BS_PUSHBUTTON, 10, 28, 20 + i);
+            MoveWindow(Button, 16 + i * 105, 10, 101, 28, FALSE);
+            Pages.pop_back();   // the tabs are on every page
+            ShowWindow(Button, SW_SHOW);
         }
-        SendMessageW(Levels, CB_SETCURSEL, Potato, 0);
 
-        Box(L"1.6 HUD", 428, 14, bHud16);
-
-        HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 208, 160, 4);
+        // Main
+        Box(L"Build immediately (builder pro)", 50, 1, bBuildImmediately);
+        Box(L"Controller auto run", 78, 2, bAutoRun);
+        Box(L"Sprint by default", 106, 3, bSprintByDefault);
+        Box(L"Builder Pro (controller)", 134, 5, bBuilderPro);
+        Box(L"Auto material change", 162, 9, bAutoMaterial);
+        Box(L"Turbo building (F7)", 190, 10, bTurboBuild);
+        Add(L"STATIC", L"Edit hold time", 0, 226, 18, 0);
+        HWND Combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 246, 160, 4);
         int Selected = 0;
         for (int i = 0; i < 5; i++)
         {
@@ -503,15 +589,47 @@ namespace GameOptions
                 Selected = i;
         }
         SendMessageW(Combo, CB_SETCURSEL, Selected, 0);
+        Add(L"STATIC", L"Controller edit button (with hold time)", 0, 282, 18, 0);
+        HWND Buttons = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 302, 200, 7);
+        for (int i = 0; i < EditButtonCount; i++)
+            SendMessageW(Buttons, CB_ADDSTRING, 0, (LPARAM)EditButtonNames[i]);
+        SendMessageW(Buttons, CB_SETCURSEL, EditButton, 0);
 
-        Add(L"STATIC", L"Train the AI on your builds", 0, 464, 18, 0);
-        HWND Styles = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 484, 120, 15);
+        // Misc
+        Page = 1;
+        Add(L"STATIC", L"Potato graphics (15 = worst, fastest)", 0, 50, 18, 0);
+        HWND Levels = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 70, 300, 13);
+        for (int i = 0; i <= 15; i++)
+        {
+            const std::wstring Item = i ? L"Level " + std::to_wstring(i) : std::wstring(L"Off");
+            SendMessageW(Levels, CB_ADDSTRING, 0, (LPARAM)Item.c_str());
+        }
+        SendMessageW(Levels, CB_SETCURSEL, Potato, 0);
+        Box(L"1.6 HUD", 106, 14, bHud16);
+        Add(L"BUTTON", L"List all UI on screen", BS_PUSHBUTTON, 142, 28, 6);
+        Add(L"BUTTON", L"List aim assist parts", BS_PUSHBUTTON, 176, 28, 8);
+
+        // Bots
+        Page = 2;
+        Add(L"STATIC", L"Train the AI on your builds", 0, 50, 18, 0);
+        HWND Styles = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 70, 120, 15);
         for (const wchar_t* Style : { L"Cranking 90's", L"Ramp Rush", L"Skybase" })
             SendMessageW(Styles, CB_ADDSTRING, 0, (LPARAM)Style);
         SendMessageW(Styles, CB_SETCURSEL, TrainStyle, 0);
-        HWND TrainButton = Add(L"BUTTON", L"Start training", BS_PUSHBUTTON, 516, 30, 16);
-        Add(L"BUTTON", L"Forget this style", BS_PUSHBUTTON, 552, 28, 17);
-        HWND TrainStatus = Add(L"STATIC", L"", 0, 588, 44, 18);
+        HWND TrainButton = Add(L"BUTTON", L"Start training", BS_PUSHBUTTON, 102, 30, 16);
+        Add(L"BUTTON", L"Forget this style", BS_PUSHBUTTON, 138, 28, 17);
+        HWND TrainStatus = Add(L"STATIC", L"", 0, 174, 36, 18);
+
+        Add(L"STATIC", L"Rate the bot you are spectating", 0, 226, 18, 0);
+        HWND What = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 246, 160, 31);
+        for (const wchar_t* Item : { L"Its last move", L"Pushing", L"Strafing", L"Running away", L"Crouch shooting" })
+            SendMessageW(What, CB_ADDSTRING, 0, (LPARAM)Item);
+        SendMessageW(What, CB_SETCURSEL, 0, 0);
+        Add(L"STATIC", L"Why? (sent to the bot)", 0, 278, 18, 0);
+        Add(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 298, 24, 32);
+        Add(L"BUTTON", L"Good move", BS_PUSHBUTTON, 332, 30, 33);
+        Add(L"BUTTON", L"Bad move", BS_PUSHBUTTON, 368, 30, 34);
+        ShowTab(0);
 
         static const wchar_t* Notes[] = { L"Not recording.", L"Recording. Build, then press F3 and Stop.",
             L"Stopped. Open the console to see what was learned.", L"Could not send it: join a match first.",

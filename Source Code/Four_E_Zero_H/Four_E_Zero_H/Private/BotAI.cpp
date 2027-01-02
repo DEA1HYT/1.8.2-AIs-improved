@@ -161,6 +161,13 @@ namespace BotAI
 
     static AFortInventory* EnsureBotInventory(AActor* BotControllerActor);
     static bool BotIsHealing(AFortPlayerPawnAthena* Pawn);
+    // the neural network, BotBrain.h
+    static void BrainEvent(void* State, float Reward);
+    static void BrainHit(void* State);
+    static void BrainStuck(void* Pawn);
+    static void BrainPiece(void* State, AActor* Pawn, double PieceZ);
+    static void BrainReload(AActor* Pawn, AActor* Weapon);
+    static int BrainMove(void* Pawn);
 
     static const UFortItemDefinition* FindItemDefByName(const wchar_t* name);
     static int BotBestGunScore(AFortPlayerControllerAthena* Controller);
@@ -6412,6 +6419,9 @@ namespace BotAI
         if (!Killer && Storm == 1 && NoKillerBecause.find("storm") == std::string::npos)
             NoKillerBecause += ", in the storm";
 
+        if (Killer)
+            BrainEvent((void*)Killer, 15.f);
+
         uint8 Cause = 0;
         std::string CauseFrom;
 
@@ -8172,6 +8182,33 @@ namespace BotAI
         L"CID_001_Athena_Commando_F_Default", L"CID_002_Athena_Commando_F_Default", L"CID_003_Athena_Commando_F_Default",
         L"CID_004_Athena_Commando_F_Default", L"CID_005_Athena_Commando_M_Default", L"CID_006_Athena_Commando_M_Default",
         L"CID_007_Athena_Commando_M_Default", L"CID_008_Athena_Commando_M_Default",
+        L"CID_009_Athena_Commando_M",
+        L"CID_010_Athena_Commando_M",
+        L"CID_011_Athena_Commando_M",
+        L"CID_012_Athena_Commando_M",
+        L"CID_013_Athena_Commando_F",
+        L"CID_014_Athena_Commando_F",
+        L"CID_015_Athena_Commando_F",
+        L"CID_016_Athena_Commando_F",
+        L"CID_017_Athena_Commando_M",
+        L"CID_018_Athena_Commando_M",
+        L"CID_019_Athena_Commando_M",
+        L"CID_020_Athena_Commando_M",
+        L"CID_021_Athena_Commando_F",
+        L"CID_022_Athena_Commando_F",
+        L"CID_023_Athena_Commando_F",
+        L"CID_024_Athena_Commando_F",
+        L"CID_025_Athena_Commando_M",
+        L"CID_026_Athena_Commando_M",
+        L"CID_027_Athena_Commando_F",
+        L"CID_028_Athena_Commando_F",
+        L"CID_029_Athena_Commando_F_Halloween",
+        L"CID_030_Athena_Commando_M_Halloween",
+        L"CID_031_Athena_Commando_M_Retro",
+        L"CID_032_Athena_Commando_M_Medieval",
+        L"CID_033_Athena_Commando_F_Medieval",
+        L"CID_034_Athena_Commando_F_Medieval",
+        L"CID_035_Athena_Commando_M_Medieval",
     };
 
     struct FBotOutfit
@@ -10399,6 +10436,7 @@ namespace BotAI
             return true;
 
         const float Shield = Target->GetShield();
+        BrainHit((void*)ShooterState);
 
         // shield takes the hit first, whatever is left goes to health
         const float FromShield = (Shield > 0.f) ? (Shield < Damage ? Shield : Damage) : 0.f;
@@ -11058,6 +11096,9 @@ namespace BotAI
             Fn = Weapon->GetFunction("Reload");
             LogLine("[RELOAD] The game's own AFortWeapon::Reload %s.", Fn ? "was found -- bots reload with it first" : "is NOT on this build");
         }
+
+        if (Controller && Weapon)
+            BrainReload((AActor*)Controller->Pawn, Weapon);
 
         if (!Fn || !Weapon || GGameReloadFaulted)
             return false;
@@ -14117,6 +14158,7 @@ namespace BotAI
     // The bot is stuck (or boxed in). Each time it happens in a row, try something stronger.
     static void BotGotStuck(AFortPlayerPawnAthena* Pawn, FBotBody& Body, const FVector& Loc, double Half, const char* Why)
     {
+        BrainStuck((void*)Pawn);
         Body.StuckLevel++;
         GStuckEvents++;
 
@@ -14595,7 +14637,7 @@ namespace BotAI
         ClientLoc[2] = 3.f;
 
         const bool bHidden = BotCamps.count((void*)Pawn) && BotCamps[(void*)Pawn].bSettled;
-        const bool bCrouchShot = BotCrouchFiring.count((void*)Pawn) && AX == 0.0 && AY == 0.0;
+        const bool bCrouchShot = (BotCrouchFiring.count((void*)Pawn) && AX == 0.0 && AY == 0.0) || BotIsHealing(Pawn);
         Params[GSM_Flags] = (bHidden || bCrouchShot) ? 2 : 0;   // 2 = wants to crouch
         Params[GSM_Roll] = 0;
         *(uint32*)(Params + GSM_View) = View;
@@ -15962,6 +16004,79 @@ namespace BotAI
         return Pick;
     }
 
+    struct FRepMontage
+    {
+        USCRIPTSTRUCT_COMMON_MEMBERS(FGameplayAbilityRepAnimMontage);
+
+        DEFINE_STRUCT_PROP(AnimMontage, UObject*);
+        DEFINE_STRUCT_PROP(PlayRate, float);
+        DEFINE_STRUCT_PROP(Position, float);
+        DEFINE_STRUCT_PROP(BlendTime, float);
+        DEFINE_STRUCT_BITFIELD_PROP(IsStopped);
+    };
+
+    // The first montage in memory whose name fits the item; the log lists every candidate.
+    static UObject* FindHealMontage(int Slot)
+    {
+        static UObject* Cache[3] = {};
+        static int RetryAt[3] = {};
+        if (Cache[Slot] || GStormTick < RetryAt[Slot])
+            return Cache[Slot];
+
+        static const char* Keys[3] = { "bandage", "medkit", "shield" };
+        std::string Listed;
+        int BestScore = 0;
+        for (int i = 0; i < TUObjectArray::Num(); i++)
+        {
+            const UObject* Object = TUObjectArray::GetObjectByIndex(i);
+            if (!Object || !Object->Class || Object->IsDefaultObject() || BotClassName(Object) != "AnimMontage")
+                continue;
+            const std::string Lower = LowerText(BotObjectName(Object));
+            if (Lower.find(Keys[Slot]) == std::string::npos)
+                continue;
+            const int Score = 1 + (Lower.find("use") != std::string::npos || Lower.find("drink") != std::string::npos ? 2 : 0) +
+                (Lower.find("1p") == std::string::npos && Lower.find("fp_") == std::string::npos ? 1 : 0);
+            Listed += Lower + ", ";
+            if (Score > BestScore) { BestScore = Score; Cache[Slot] = (UObject*)Object; }
+        }
+        LogLine("[HEAL-ANIM] slot %d candidates: %s-> %s", Slot, Listed.c_str(),
+            Cache[Slot] ? BotObjectName(Cache[Slot]).c_str() : "NOTHING");
+        if (!Cache[Slot])
+            RetryAt[Slot] = GStormTick + 300;
+        return Cache[Slot];
+    }
+
+    // Writes the ability system's replicated montage, which every client plays for other players' pawns.
+    static void BotShowHeal(AFortPlayerStateAthena* PlayerState, int Slot, bool bPlay)
+    {
+        if (!PlayerState || !PlayerState->HasAbilitySystemComponent() || !PlayerState->AbilitySystemComponent)
+            return;
+        auto Asc = (UObject*)PlayerState->AbilitySystemComponent;
+        const uint32 Offset = Asc->GetOffset("RepAnimMontageInfo");
+        if (Offset == (uint32)-1)
+            return;
+        auto Rep = (FRepMontage*)((uint8*)Asc + Offset);
+
+        static std::set<void*> Playing;
+        if (bPlay)
+        {
+            UObject* Montage = FindHealMontage(Slot);
+            if (!Montage)
+                return;
+            Rep->GetAnimMontage() = Montage;
+            Rep->GetPlayRate() = 1.f;
+            Rep->GetPosition() = 0.f;
+            Rep->GetBlendTime() = 0.2f;
+            Rep->SetIsStopped(false);
+            Playing.insert((void*)PlayerState);
+        }
+        else if (Playing.erase((void*)PlayerState))
+            Rep->SetIsStopped(true);
+        else
+            return;
+        ((AActor*)PlayerState)->ForceNetUpdate();
+    }
+
     static void BotCancelHeal(FBotHeal& H, AFortPlayerPawnAthena* Pawn, AFortPlayerStateAthena* PlayerState, const char* Why)
     {
         if (!H.bActive)
@@ -15975,6 +16090,7 @@ namespace BotAI
         }
 
         H.bActive = false;
+        BotShowHeal(PlayerState, 0, false);
         H.NextCheckTick = GStormTick + 60;
         GHealsInterrupted++;
 
@@ -16038,9 +16154,12 @@ namespace BotAI
                 H.bAbilitySeen = true;
 
             // the game's ability did not start: play the sound ourselves (the item is still in the bot's hands)
-            if (!H.bSoundPlayed && !H.bAbilitySeen && GStormTick >= H.StartTick + 30)
+            // A bot has no client of its own, so the montage and sound are sent to everyone from here, even when
+            // the ability reports that it is running.
+            if (!H.bSoundPlayed && GStormTick >= H.StartTick + 20)
             {
                 H.bSoundPlayed = true;
+                BotShowHeal(PlayerState, H.Info.Kind == 2 ? 2 : (H.Info.Score >= 5 ? 1 : 0), true);
 
                 const int Slot = (H.Info.Kind == 2) ? 2 : (H.Info.Score >= 5 ? 1 : 0);
                 PlaySoundNearby(FindHealSound(Slot), Pawn->K2_GetActorLocation(), 5000.0);
@@ -16100,6 +16219,7 @@ namespace BotAI
             LastKnownHealth[(void*)Controller] = Pawn->GetHealth();
 
             H.bActive = false;
+            BotShowHeal(PlayerState, 0, false);
             H.NextCheckTick = GStormTick + 20;
             GHealsFinished++;
             BotArmRetryAt.erase((void*)Pawn);
@@ -16203,6 +16323,7 @@ namespace BotAI
     // Opens the chest (it opens on everybody's screen) and offers everything in it to the bot.
     static void BotOpenChest(AActor* Chest, AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PlayerState)
     {
+        BrainEvent((void*)PlayerState, 15.f);
         SetBoolByName((UObject*)Chest, "bAlreadySearched", true);
         InvokeNoArgs((UObject*)Chest, "OnRep_bAlreadySearched");
         InvokeNoArgs((UObject*)Chest, "ForceNetUpdate");
@@ -17315,6 +17436,7 @@ namespace BotAI
 
         GBotPieceSpots.push_back({ (AActor*)Building, Loc, Kind });
         RememberBuild((AActor*)Building, Class, Loc, (PS && PS->HasTeamIndex()) ? (int)PS->TeamIndex : -1);
+        BrainPiece((void*)PS, (AActor*)Controller->Pawn, Loc.Z);
         Building->ForceNetUpdate();
         return Building;
     }
@@ -17462,6 +17584,7 @@ namespace BotAI
     }
 
 #include "BotTraining.h"
+#include "BotBrain.h"
 
     // Moves the bot along the centre line of the stair (or flat bridge piece) it just built. The height comes from the
     // slope itself, not from the movement physics, so the bot cannot slide off, clip the side or fall part way up.
@@ -20614,7 +20737,7 @@ namespace BotAI
                     {
                         BotStoppedForFight.erase((void*)Pawn);   // movement is being handled by the build fight
                     }
-                    else if (Flat > 1.0 && BotWantsToFlee(Controller, Pawn))
+                    else if (Flat > 1.0 && (BotWantsToFlee(Controller, Pawn) || BrainMove((void*)Pawn) == 2))
                     {
                         BotStoppedForFight.erase((void*)Pawn);
                         MakeBotSprint(Pawn, true, GStormTick);
@@ -20632,7 +20755,7 @@ namespace BotAI
                         }
                     }
                     else if (Flat > ((HeldKind == BotGun_Rifle || HeldKind == BotGun_Smg || HeldKind == BotGun_Pistol)
-                        ? Habit(PreferredRange, GHabits.FightRange) : PreferredRange) || !bTargetVisible)
+                        ? Habit(PreferredRange, GHabits.FightRange) : PreferredRange) * (BrainMove((void*)Pawn) == 0 ? 0.45 : 1.0) || !bTargetVisible)
                     {
                         BotStoppedForFight.erase((void*)Pawn);
 
@@ -20733,7 +20856,7 @@ namespace BotAI
                         }
                     }
                     // Stand and crouch for part of the fight (tighter shots), side step for the rest.
-                    else if (FConfiguration::BotDifficulty >= 2 && Flat > 300.0 &&
+                    else if (FConfiguration::BotDifficulty >= 2 && Flat > 300.0 && BrainMove((void*)Pawn) != 3 &&
                         !(Flat > 700.0 && (reportCounter_forDir / 45 + (int)(BotPersonalSeed((void*)Pawn) % 7)) % 3 == 0))
                     {
                         BotStoppedForFight.erase((void*)Pawn);
@@ -21784,6 +21907,7 @@ namespace BotAI
         GStormTick++;
 
         TrainTick(GameState);
+        BrainTick(GameState);
 
         KeepBotsOnTheirOwnPawns(GameState);
 

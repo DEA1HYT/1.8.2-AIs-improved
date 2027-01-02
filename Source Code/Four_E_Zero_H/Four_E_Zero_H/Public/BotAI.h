@@ -150,6 +150,9 @@ namespace BotAI
 
     void TrainCommand(AFortPlayerControllerAthena* Controller, const char* Args);
 
+    // A spectator's rating of the bot they are watching.
+    void RateCommand(AFortPlayerControllerAthena* Controller, const char* Args);
+
     // Writes a line to the server log.
     void Note(const char* Text);
 }

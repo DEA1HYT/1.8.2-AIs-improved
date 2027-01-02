@@ -16004,7 +16004,7 @@ namespace BotAI
         return Pick;
     }
 
-    struct FRepMontage
+    struct FGameplayAbilityRepAnimMontage
     {
         USCRIPTSTRUCT_COMMON_MEMBERS(FGameplayAbilityRepAnimMontage);
 
@@ -16055,7 +16055,7 @@ namespace BotAI
         const uint32 Offset = Asc->GetOffset("RepAnimMontageInfo");
         if (Offset == (uint32)-1)
             return;
-        auto Rep = (FRepMontage*)((uint8*)Asc + Offset);
+        auto Rep = (FGameplayAbilityRepAnimMontage*)((uint8*)Asc + Offset);
 
         static std::set<void*> Playing;
         if (bPlay)
